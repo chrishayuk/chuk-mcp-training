@@ -4,6 +4,72 @@ Status of `chuk-mcp-training` against the spec (`docs/specs/chuk-mcp-training-sp
 plus the cross-cutting work that isn't a single milestone. Milestones are gated by the
 proving experiments E0–E5 (spec §15): a milestone isn't done until its E is green.
 
+## Silent checkpoint loss — a failed upload is never retried and never reported (2026-07-25)
+
+**Status: root cause identified in code, end-to-end reproduction queued.**
+
+A run wrote `step_1500/{model.safetensors,meta.json,.ready}` into `CHUK_CKPT_DIR`,
+logged it, and `list_checkpoints` stayed empty. No error, no `artifact` event, no log
+line. The checkpoint existed only on the worker and would have died with the Colab
+runtime.
+
+`outputs.rs`, `OutputCollector::collect`:
+
+```rust
+// Mark collected regardless: a match that fails to upload should not
+// be retried every tick forever.
+self.collected.insert(name.clone());
+if uploaded { /* ...send Artifact... */ }
+```
+
+The intent is right — don't retry forever — but the consequence is **permanent,
+silent data loss**. A single failed PUT retires the match, and because the
+`Artifact` message is gated on success, nothing downstream ever learns the
+checkpoint is missing. A run can train for hours and land nothing, reporting
+healthy the whole way.
+
+### Fix
+
+- **Bounded retries** with backoff, not one attempt: `collected` should mean
+  *uploaded*, not *attempted*.
+- **Surface the failure.** A checkpoint that exhausts its retries must emit an
+  event the run can be judged on. Silence must not be indistinguishable from
+  success.
+- **Consider failing the run.** A train run whose checkpoints are not landing is
+  usually not worth continuing; at minimum the gate machinery should be able to see
+  it.
+
+### Related: prove the write path before producing bytes for it
+
+The general lesson is that pre-flight should include the *output* path, not just
+inputs. A `step_0` probe checkpoint written immediately — tiny, seconds in — turns
+this from "discovered at step 1500, forty minutes in" into "discovered before any
+real work". Cheap, and it belongs in the trainer contract rather than in each
+trainer.
+
+## Crash-looping runs are uncancellable and hold their worker (2026-07-25)
+
+**Status: open. Observed live.**
+
+A run that dies during startup is restarted by its worker indefinitely. Observed:
+**ten `running` events** for one run over ~30 minutes, and **two `stop_run` calls
+ignored** — the CP recorded the cancel, the worker never acted on it, because it
+re-launched the job faster than the cancellation was delivered.
+
+Consequences, both live today:
+
+- **No restart budget.** Nothing counts "this has died 10 times in 30 minutes".
+  With `timeout_s: 21600` the loop would have run for six hours.
+- **Fleet starvation.** On a single-worker fleet this is a denial of service: three
+  queued runs sat behind one broken job and only progressed because a second Colab
+  runtime was started by hand.
+
+### Fix
+
+- **Restart budget**: N failures within a window ⇒ `failed`, not `assigned` again.
+- **Cancel must beat restart**: check cancellation *before* respawning, not only
+  between heartbeats. A `cancelled` run must never be relaunched.
+
 ## Cross-worker comparability — metrics are not portable between devices (2026-07-25)
 
 **Status: open, needs isolating before any sweep or replicate spans device types.**
