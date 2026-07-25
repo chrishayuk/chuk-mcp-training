@@ -6,7 +6,16 @@ FROM python:3.12-slim AS build
 RUN pip install --no-cache-dir uv
 COPY mcp/ /build/
 WORKDIR /build
-RUN uv pip install --system --no-cache .
+# Install exactly the dependency set CI tested: the lockfile, not a fresh
+# resolve. `uv pip install .` re-resolves at build time, so a chuk-mcp-server /
+# httpx / pydantic release could land in production having never run against
+# this package's tests -- the deploy is gated on those tests, which only means
+# something if prod and CI install the same graph. Runtime deps only (--no-dev),
+# then the project itself without re-resolving.
+RUN uv export --frozen --no-dev --no-emit-project --format requirements-txt \
+        > /tmp/requirements.txt \
+    && uv pip install --system --no-cache -r /tmp/requirements.txt \
+    && uv pip install --system --no-cache --no-deps .
 
 FROM python:3.12-slim
 RUN useradd --create-home mcp
