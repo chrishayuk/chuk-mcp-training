@@ -4,7 +4,131 @@ Status of `chuk-mcp-training` against the spec (`docs/specs/chuk-mcp-training-sp
 plus the cross-cutting work that isn't a single milestone. Milestones are gated by the
 proving experiments E0–E5 (spec §15): a milestone isn't done until its E is green.
 
+## Determinism: content-addressed inputs are not bit-reproducible outputs (2026-07-25)
+
+**Status: open by design, but undocumented, which is the actual risk.**
+
+Every *input* a run consumes is now pinned and verified, and each check fails closed:
+tokenizer by sha, base checkpoint by sha, corpus by catalog identity re-proved before
+any GPU time, code by unit sha. Two machines independently built the same maths corpus
+and agreed on 96,894 rows, a 710-row validation split, and a pre-midtrain val NLL of
+**1.5893 to four decimals** across MPS and CUDA.
+
+It is very easy to read that and conclude the pipeline is reproducible. It is not, and
+the distinction needs writing down before someone reports a seed delta that is really a
+kernel delta.
+
+**Re-running the same seed, on the same card, with the same corpus and the same code
+unit does not give bit-identical weights.** `torch.manual_seed` fixes the RNG stream and
+nothing else. It does not fix:
+
+- **cuDNN/cuBLAS algorithm selection**, which is heuristic and can vary by free VRAM and
+  by what else is resident;
+- **TF32**, on by default for matmul/conv on Ampere and later;
+- **Atomics in backward reductions.** This model ties `lm_head.weight` to
+  `embed.weight`, so every step hits an `index_add`-shaped scatter — the textbook
+  nondeterministic reduction, because float addition is not associative and the atomic
+  order is not fixed.
+
+So the property the harness actually provides is a **deterministic identity pipeline,
+not a deterministic computation pipeline**: any two numbers it produces are provably
+about the same tokenizer, base, corpus and code. That is the property a replicate set
+needs — seed variance is only measurable if everything else is held — and it is worth
+strictly more here than bit-reproducibility would be.
+
+Note also that 1.5893 is a **forward pass**. It shows the two devices agree on
+evaluation given identical inputs. It says nothing about training transferring across
+devices, so the "keep a replicate set on one device" rule below still stands, for the
+reason it always did.
+
+### What would change this, if it ever matters
+
+Bit-reproducibility is purchasable and it is not free: `torch.use_deterministic_algorithms(True)`,
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`, TF32 off, and a deterministic scatter for the tied
+embedding gradient. Expect a material throughput cost and expect some kernels to have no
+deterministic implementation at all. **Do not buy it speculatively.** The case for it is
+a specific claim that needs it — "this exact checkpoint is reconstructible from source"
+— and no result here has made that claim yet.
+
+### What the harness should do meanwhile
+
+- **Record the determinism-relevant environment per run**, alongside `device`: torch and
+  cuDNN version, driver, GPU model, TF32 state. Today a run's record cannot distinguish
+  "same seed, different kernels" from "different seed", and those have opposite meanings.
+- **Say so in the docs**, next to the content-addressing story, which currently reads as
+  a stronger guarantee than it is.
+
+## A cancelled run keeps its GPU memory, and the next run pays for it (2026-07-25)
+
+**Status: open. Cost a run within minutes of being observed.**
+
+`stop_run` on `EXEC-…-00027` returned cleanly: the control plane recorded `cancelled`,
+exit code −15, and the worker reported the kill. The next run assigned to that worker
+died at its first forward pass:
+
+```
+CUDA out of memory. Tried to allocate 280.00 MiB.
+GPU 0 has a total capacity of 14.56 GiB of which 85.81 MiB is free.
+Process 36278 has 12.88 GiB memory in use.
+Including non-PyTorch memory, this process has 1.59 GiB memory in use.
+```
+
+The new run wanted 280MB and was using 1.59GB. **12.88GB was still held by the
+cancelled run's process**, which had outlived the cancel that reported success.
+
+This is worse than a leak, because the control plane's record says the card is free. A
+scheduler that trusts `cancelled` will keep assigning work to a worker that cannot run
+it, and every one of those runs fails for a reason that has nothing to do with the run.
+
+### Fix
+
+- **Verify the child is gone, don't assume it.** SIGTERM → grace → SIGKILL is the
+  contract; the worker should confirm process exit (and reap it) before reporting the
+  kill, and escalate if it does not.
+- **Report free VRAM in the heartbeat**, and refuse assignment to a worker whose card is
+  substantially occupied while it claims to be idle. The telemetry already samples
+  `sys/*`; this is a scheduling gate on data that mostly exists.
+- **A worker that cannot clear its card should drain itself** rather than accept work it
+  will fail.
+
+Interim, operationally: after cancelling a training run on Colab, restart the runtime
+rather than the worker cell. Re-running the cell rejoins the fleet but does not reclaim
+VRAM held by an orphaned process.
+
 ## Silent checkpoint loss — a failed upload is never retried and never reported (2026-07-25)
+
+**Status: FIXED and verified in production 2026-07-25 (`64f23ab`, `b28b6bb`, deploy v66).**
+`list_checkpoints` returned `step_0` with complete lineage on `EXEC-…-00035`, the first
+run after the deploy. The diagnosis below was **wrong about where the fault was** — kept
+because the correction is the useful part.
+
+**It was never the worker.** The uploads were succeeding, which is exactly why nothing
+appeared in the logs: only failures log. `ingest_checkpoint` read each checkpoint back
+out of R2 to sha256 it, and `model.safetensors` is 606,621,456 bytes against a
+shared-cpu-1x with **256 MB**. Not slow, not flaky — impossible, every time, for every
+checkpoint. It also explains the repeated `running` events seen on those runs: those
+were workers reconnecting after the control plane died.
+
+The worker now hashes each file as it uploads it — the bytes are already in hand, and
+the wire has carried unused `sha256`/`bytes` fields on `Artifact` since M1 — and the
+control plane uses that instead of fetching. The download survives as a warned fallback.
+
+The `collected`-means-*attempted* bug below was real and is also fixed, but it was not
+what was happening.
+
+**And the archiver had to be fixed in the same breath**, or the fix would have moved the
+crash rather than removed it: the sweep runs on a timer over every completed run with a
+checkpoint and reached Drive the same way, so checkpoints would finally have landed and
+the control plane would have started crash-looping on the first sweep. Hot→final needs
+no bytes (server-side CopyObject) and is now unconditional; only the Drive leg is gated,
+refusing above 64MiB rather than attempting it.
+
+**Still open:** Drive cannot accept a checkpoint at all until `upload_to_path` streams,
+so checkpoints reach `ckpt-final` and stop — they live on R2's lifecycle rules rather
+than in the canonical copy. And 256MB permanently disables both the ingest fallback and
+the Drive leg; the machine is worth revisiting on cost grounds alone.
+
+### The original write-up, preserved
 
 **Status: root cause identified in code, end-to-end reproduction queued.**
 
