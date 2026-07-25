@@ -106,6 +106,39 @@ jobs:
             cargo llvm-cov --no-report -p chuk-train-controlplane -- pg_live --ignored
           cargo llvm-cov report --json | python3 scripts/check_coverage.py
 
+  # The Python half of the tree — the MCP tool surface agents actually call, and
+  # the capture library that runs inside every trainer. Same >=90%-per-file bar
+  # as the Rust gate, same no-allowlist policy; coverage.py measures the package
+  # only (see scripts/check_coverage_py.py). No Rust here, so it needs neither
+  # the toolchain nor the sibling repo.
+  python:
+    name: python (pytest · ≥90% lines, every file)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      # The MCP surface: every tool driven against a loopback fake control
+      # plane, so the assertions are on the REST calls really made.
+      - name: chuk-train-mcp
+        working-directory: mcp
+        run: |
+          uv sync --all-groups --frozen
+          uv run coverage run -m pytest -q
+          uv run coverage json -o - | python3 ../scripts/check_coverage_py.py mcp
+
+      # chuk_introspect: CPU torch only (pyproject pins the pytorch-cpu index
+      # for linux, so this pulls a ~200 MB wheel rather than the CUDA stack).
+      - name: chuk-introspect
+        working-directory: introspect
+        run: |
+          uv sync --all-groups --frozen
+          uv run coverage run -m pytest -q
+          uv run coverage json -o - | python3 ../scripts/check_coverage_py.py introspect
+
   # chuk-compute M2: build the worker for every distributed target (the
   # SUPPORTED_TARGETS matrix). Linux-musl via cargo-zigbuild; darwin natively on
   # a macOS runner. Uploads each binary as an artifact for the release / image.
@@ -171,7 +204,9 @@ jobs:
   # mirrors would be wrong. Needs the FLY_API_TOKEN repo secret.
   deploy:
     name: fly deploy
-    needs: [check]
+    # Gated on the Python job too: this deploys the hosted MCP app as well as
+    # the control plane, so a broken tool surface must not reach production.
+    needs: [check, python]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     concurrency:

@@ -448,7 +448,19 @@ def build_server(client: ControlPlaneClient | None = None) -> ChukMCPServer:
         verdict flip lands a gate_evaluated event in run_events.
         Returns the run's gates after registration.
         """
-        request = RegisterGateRequest(name=name, expr=expr, action=GateAction(action))
+        try:
+            gate_action = GateAction(action)
+        except ValueError:
+            # Constructing the enum happens before _envelope sees anything, so
+            # an out-of-vocabulary action would otherwise raise straight out of
+            # the tool -- the one thing the envelope pattern promises never
+            # happens. Name the valid actions rather than echoing a bare enum
+            # error: the agent can then fix the call without a second attempt.
+            return Envelope.failure(
+                "bad_action",
+                f"action must be one of {[a.value for a in GateAction]}, got {action!r}",
+            )
+        request = RegisterGateRequest(name=name, expr=expr, action=gate_action)
         return await _envelope(cp.post_raw(api_run_gates(run_id), request))
 
     @mcp.tool
