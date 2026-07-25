@@ -4,6 +4,76 @@ Status of `chuk-mcp-training` against the spec (`docs/specs/chuk-mcp-training-sp
 plus the cross-cutting work that isn't a single milestone. Milestones are gated by the
 proving experiments E0–E5 (spec §15): a milestone isn't done until its E is green.
 
+## Cross-worker comparability — metrics are not portable between devices (2026-07-25)
+
+**Status: open, needs isolating before any sweep or replicate spans device types.**
+
+Dispatching the same code unit to an M3/MPS worker and a Colab T4 produced a
+pre-midtrain validation NLL of **1.6079** and **1.4904** — same base checkpoint
+(sha-verified identical), same code unit, same corpus generator and seed. ~7%
+apart, which is larger than the effect the runs were measuring.
+
+That number has **at least two** contributing causes and they have not been
+separated:
+
+1. **The corpus was not the same corpus.** The generator's drill half is
+   deterministic (pure-python RNG; 1,859,026 tokens bit-identical on both hosts),
+   but its replay half streams HuggingFace with
+   `shuffle(seed=…, buffer_size=10000)`, whose order depends on shard arrival.
+   Rebuilds differ (1,521,190 vs 1,521,059 replay tokens; 96,889 vs 96,890 rows),
+   and because that trainer slices validation as "the last 10% of replay rows",
+   the two runs **validated on different data** — 663 rows against 710. Most of
+   the gap is probably this.
+2. **Device arithmetic.** fp32 accumulation order, kernel selection and reduction
+   strategies genuinely differ between MPS and CUDA. Unknown magnitude here,
+   because (1) was not controlled.
+
+### Why this matters to the harness specifically
+
+The control plane assigns runs to whichever worker is idle. A sweep, a seed
+replicate, or a before/after comparison can therefore straddle device types
+**silently**, and nothing in the run record says the two numbers are not
+commensurable. Today the fleet is homogeneous enough that this has not bitten;
+it will the moment a rented CUDA box and a local MPS worker are both live.
+
+### (1) is not something to investigate — it is something to stop doing
+
+The catalog is exact by construction: identity is `sha256(JCS(manifest_core))`
+over per-file shas, sizes and offsets. A corpus fetched by `content_sha` is
+byte-identical or it fails. **The divergence exists only because nothing fetches
+it** — `run_mathonly_unit.sh` rebuilds on each worker, so "deterministic given the
+seed" was doing work the seed cannot do.
+
+The gap in the way of that: registration today uploads a **manifest, not bytes**.
+`tiny-model/mathonly-midtrain` (`5a2d98b92889652a…`) has `"locations": []`, so it
+is a verification anchor and not yet a distribution mechanism. Closing it needs a
+location for the content — an R2 upload alongside registration, the way
+`tiny-model/tinystories-raw` already has a public `r2.dev` URL — and then the
+entrypoint fetches and verifies instead of rebuilding, exactly as it already does
+for the base checkpoint.
+
+Until then the honest statement is that the corpus is reproducible **per build**,
+not per seed, and any two runs must share a build to be compared.
+
+### Investigate
+
+- **Isolate (1) from (2)** once fetching lands: dispatch the same `content_sha` to
+  an MPS and a CUDA worker and re-measure. Any residual gap is device.
+- **Quantify (2) at all** if it survives: a fixed-input forward pass on a pinned
+  checkpoint, same tokens, both devices — a one-number reproducibility probe the
+  harness could ship and record per worker.
+- **Decide what the CP should do about it.** Options, roughly in order of cost:
+  record `device`/`arch` on every metric series so cross-device comparisons are
+  at least *visible*; let a run spec pin a device class the way it already pins
+  `min_vram_gb`; or refuse to schedule a sweep's children across heterogeneous
+  workers unless explicitly allowed.
+
+### Immediate rule of thumb, until this is settled
+
+**Keep a replicate set on one device.** Seed variance and device variance are not
+separable after the fact, and a replicate exists precisely to measure the former.
+
+
 ## Milestones
 
 | # | Scope | Code | Proven | Gate |
