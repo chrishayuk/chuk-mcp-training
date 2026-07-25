@@ -4,7 +4,7 @@
 //! cancel racing a replayed JobStarted) don't need cross-file test plumbing.
 
 use super::connection::should_reap;
-use super::messages::{kill_reason_state, run_id, step_from_uri};
+use super::messages::{kill_reason_state, reported_sha256, run_id, step_from_uri};
 use super::schedule::{dataset_label, eligible_for_assignment};
 use super::*;
 use crate::artifacts::FsArtifactStore;
@@ -19,6 +19,28 @@ fn step_parses_from_the_trailing_segment() {
     assert_eq!(step_from_uri("step_0"), Some(0));
     assert_eq!(step_from_uri("ckpt-hot/RUN-1/final"), None);
     assert_eq!(step_from_uri("ckpt-hot/RUN-1/step_x"), None);
+}
+
+#[test]
+fn reported_sha256_finds_the_named_file_and_is_absent_otherwise() {
+    let meta = serde_json::json!({"files": [
+        {"path": ".ready", "sha256": "aa", "bytes": 0},
+        {"path": "model.safetensors", "sha256": "bb", "bytes": 606_621_456u64},
+    ]});
+    assert_eq!(reported_sha256(&meta, "model.safetensors"), Some("bb".to_owned()));
+    assert_eq!(reported_sha256(&meta, "optimizer.pt"), None);
+
+    // Every shape an older worker or a malformed report can produce must fall
+    // through to None rather than panic -- the fallback path handles it.
+    assert_eq!(reported_sha256(&serde_json::Value::Null, "model.safetensors"), None);
+    assert_eq!(reported_sha256(&serde_json::json!({}), "model.safetensors"), None);
+    assert_eq!(reported_sha256(&serde_json::json!({"files": "nope"}), "model.safetensors"), None);
+    assert_eq!(
+        reported_sha256(&serde_json::json!({"files": [{"path": "model.safetensors"}]}),
+                        "model.safetensors"),
+        None,
+        "a file entry with no hash is not a hash"
+    );
 }
 
 #[test]

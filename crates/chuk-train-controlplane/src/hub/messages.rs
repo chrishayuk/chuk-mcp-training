@@ -8,6 +8,23 @@ use super::*;
 /// value it stamps into each train job's checkpoint [`wire::OutputRule`]).
 const ARTIFACT_CHECKPOINT: &str = "checkpoint";
 
+/// The sha256 the worker reported for one file inside an artifact, from the
+/// `{"files": [{"path", "sha256", "bytes"}]}` shape its output collector sends.
+///
+/// The worker hashes each file as it uploads it, when the bytes are already in
+/// hand. Trusting that is not a weakening: the alternative is for the control
+/// plane to fetch the object back out of the same store the worker just wrote
+/// it to, which proves the store round-trips and nothing about the worker.
+pub(super) fn reported_sha256(meta: &Value, file: &str) -> Option<String> {
+    meta.get("files")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("path").and_then(Value::as_str) == Some(file))?
+        .get("sha256")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 impl Hub {
     pub async fn on_message(&self, worker_id: &WorkerId, msg: wire::WorkerToCp) -> Result<()> {
         self.store.worker_seen(worker_id).await?;
@@ -54,10 +71,14 @@ impl Hub {
                 }
             },
             wire::WorkerToCp::Artifact {
-                job_id, class, uri, ..
+                job_id,
+                class,
+                uri,
+                meta,
+                ..
             } => {
                 if class.as_str() == ARTIFACT_CHECKPOINT {
-                    self.ingest_checkpoint(&run_id(&job_id), &uri).await?;
+                    self.ingest_checkpoint(&run_id(&job_id), &uri, &meta).await?;
                 } else {
                     debug!(class = %class, uri = %uri, "artifact of unhandled class; ignoring");
                 }
@@ -138,17 +159,34 @@ impl Hub {
     /// Interpret a checkpoint-class artifact: read back its model + partial
     /// sidecar from the store, complete the lineage (the merge a worker used to
     /// do), rewrite the sidecar, and record it.
-    async fn ingest_checkpoint(&self, run_id: &RunId, uri: &str) -> Result<()> {
+    async fn ingest_checkpoint(&self, run_id: &RunId, uri: &str, meta: &Value) -> Result<()> {
         let Some(step) = step_from_uri(uri) else {
             warn!(uri, "checkpoint artifact uri has no step_<n> segment; ignoring");
             return Ok(());
         };
-        let model = self
-            .artifacts
-            .get(&keys::checkpoint_file(&run_id.0, step, CHECKPOINT_MODEL_FILE))
-            .await
-            .with_context(|| format!("reading checkpoint step_{step} model"))?;
-        let model_hash = hex::encode(Sha256::digest(&model));
+        let model_hash = match reported_sha256(meta, CHECKPOINT_MODEL_FILE) {
+            Some(hash) => hash,
+            // No hash reported: an older worker, or a class whose collector does
+            // not hash. Fall back to reading the object back and hashing it
+            // here — correct, but it pulls the whole file into this process, and
+            // this process is a 256MB machine. A 606MB checkpoint took that
+            // fallback every time and the ingest could not survive it: the
+            // upload succeeded, the artifact arrived, and the checkpoint was
+            // never recorded, with nothing in the run's log to say so.
+            None => {
+                warn!(
+                    run = %run_id.0, step,
+                    "checkpoint reported no {CHECKPOINT_MODEL_FILE} hash; falling back to \
+                     downloading it to hash here, which will fail on a large checkpoint"
+                );
+                let model = self
+                    .artifacts
+                    .get(&keys::checkpoint_file(&run_id.0, step, CHECKPOINT_MODEL_FILE))
+                    .await
+                    .with_context(|| format!("reading checkpoint step_{step} model"))?;
+                hex::encode(Sha256::digest(&model))
+            }
+        };
 
         let meta = self.complete_meta(run_id, step).await?;
         // Rewrite the sidecar so retrieval + lazarus see complete lineage.
