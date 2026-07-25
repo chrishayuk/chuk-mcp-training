@@ -648,6 +648,34 @@ async fn pump_skips_a_worker_already_running_a_job() {
 }
 
 #[tokio::test]
+async fn submit_returns_the_run_even_when_the_pump_fails() {
+    // Regression, 2026-07-25: submit() used to propagate a pump() failure, so a
+    // run that was already durably queued reported http_500 to the caller. The
+    // MCP client saw 5xx, retried the POST, and one submit_run created FOUR runs
+    // -- three of which a worker picked up and executed.
+    //
+    // An idle worker plus an unregistered code unit is exactly that shape: the
+    // run is created, pump() tries to assign it, job assembly fails. The
+    // submission has still succeeded, and pump runs again on every worker
+    // connect/heartbeat/completion, so the run stays assignable.
+    let hub = test_hub().await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let worker = WorkerId("w-idle-for-pump-failure".into());
+    hub.attach(&worker, tx, &[], &Hardware::default()).await.unwrap();
+
+    let run = hub
+        .submit("t", &RunSpec::Train(Box::new(train_template())), None, None)
+        .await
+        .expect("submit must not fail for a run it has already created");
+
+    assert_eq!(
+        hub.store.run(&run).await.unwrap().unwrap().summary.state,
+        RunState::Queued,
+        "the run is durably queued and still assignable"
+    );
+}
+
+#[tokio::test]
 async fn attach_pump_fails_closed_when_the_code_unit_is_not_registered() {
     let hub = test_hub().await;
     let run = hub.submit("t", &RunSpec::Train(Box::new(train_template())), None, None).await.unwrap();

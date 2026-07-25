@@ -124,6 +124,33 @@ async def test_a_persistent_5xx_gives_up_after_the_retry_budget(cp, client, monk
     assert len(cp.requests) == 4, "the full attempt budget"
 
 
+async def test_a_5xx_on_a_POST_is_NOT_retried(cp, client, monkeypatch) -> None:
+    """A 5xx on a non-idempotent write means the outcome is UNKNOWN, not that
+    nothing happened -- the control plane may have committed and then failed.
+
+    Regression for 2026-07-25: one submit_run returned http_500 to the caller and
+    created FOUR runs. Every retry re-POSTed, the CP created a run each time, and
+    three of them were picked up by a worker and executed. The retry budget is 4,
+    which is exactly how many appeared.
+    """
+    monkeypatch.setattr("chuk_train_mcp.client._RETRY_BACKOFF_S", 0.0)
+    cp.fail("POST", "/api/runs", 500, "internal error")
+
+    with pytest.raises(ControlPlaneError) as caught:
+        await client.post_raw("/api/runs", Model(value=1))
+    assert caught.value.code == "http_500"
+    assert len(cp.requests) == 1, "a write must never be repeated on an unknown outcome"
+
+
+async def test_a_5xx_on_a_DELETE_is_still_retried(cp, client, monkeypatch) -> None:
+    # DELETE is idempotent in this API -- cancelling a cancelled run is a no-op --
+    # so transient 5xxs there are still worth riding out.
+    monkeypatch.setattr("chuk_train_mcp.client._RETRY_BACKOFF_S", 0.0)
+    cp.sequence("DELETE", "/api/runs/r1", [Reply(503, {"e": 1}), Reply(200, {"ok": True})])
+    assert await client._request("DELETE", "/api/runs/r1") == {"ok": True}
+    assert len(cp.requests) == 2
+
+
 async def test_a_transport_failure_is_retried_then_surfaced(monkeypatch) -> None:
     monkeypatch.setattr("chuk_train_mcp.client._RETRY_BACKOFF_S", 0.0)
     client = ControlPlaneClient(base_url=REFUSED_URL, api_token="t")

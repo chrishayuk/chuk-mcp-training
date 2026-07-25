@@ -67,8 +67,23 @@ class ControlPlaneClient:
     async def _request(self, method: str, path: str, *,
                        params: dict[str, Any] | None = None,
                        json: dict[str, Any] | None = None) -> Any:
+        # Retry only what is safe to repeat. A 5xx on a POST means the outcome is
+        # UNKNOWN, not that nothing happened -- the control plane may already have
+        # committed the write and failed afterwards. Retrying then duplicates it.
+        #
+        # Observed 2026-07-25: one submit_run returned http_500 to the caller and
+        # created FOUR runs. The control plane had created each one before the
+        # error, the client saw 5xx, and _MAX_ATTEMPTS is 4. Three of those runs
+        # were picked up by a worker and executed before anyone noticed.
+        #
+        # GET/HEAD/OPTIONS are idempotent by definition; DELETE is idempotent in
+        # this API (cancelling a cancelled run is a no-op). POST is not, and no
+        # amount of backoff makes it so -- fixing that needs an idempotency key on
+        # the endpoint, not a client-side retry.
+        idempotent = method.upper() in {"GET", "HEAD", "OPTIONS", "DELETE"}
+        attempts = _MAX_ATTEMPTS if idempotent else 1
         last: ControlPlaneError | None = None
-        for attempt in range(_MAX_ATTEMPTS):
+        for attempt in range(attempts):
             try:
                 response = await self._http().request(
                     method, path, params=params, json=json, headers=self._auth_headers()
@@ -82,7 +97,7 @@ class ControlPlaneClient:
                 if response.status_code < 500:
                     raise error  # client error — retrying won't help
                 last = error
-            if attempt < _MAX_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 await asyncio.sleep(_RETRY_BACKOFF_S * (2 ** attempt))
         raise last  # exhausted retries on a transient failure
 
