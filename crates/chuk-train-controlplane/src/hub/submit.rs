@@ -17,7 +17,23 @@ impl Hub {
             .create_run(name, spec, experiment_ref, created_by, None)
             .await?;
         self.mirror_created(&run_id, spec, experiment_ref);
-        self.pump().await?;
+        // The run is durably queued the moment create_run returns, so the
+        // submission HAS succeeded. Pumping is the scheduler's job and it runs
+        // again on every worker connect, heartbeat and completion (see
+        // connection.rs / control.rs / schedule.rs), so a queued run is picked up
+        // regardless of what happens here.
+        //
+        // Propagating this error reported a false negative for work already
+        // committed: 2026-07-25 a submit_run returned 500 to the caller while the
+        // run existed and was runnable. The caller's client retried the 5xx --
+        // reasonably, since a 5xx normally means "nothing happened" -- and created
+        // FOUR runs, three of which a worker executed. Log and carry on.
+        if let Err(error) = self.pump().await {
+            tracing::warn!(
+                run = %run_id, %error,
+                "submit: pump failed; run stays queued for the next scheduler tick"
+            );
+        }
         Ok(run_id)
     }
 
