@@ -58,6 +58,14 @@ impl ArtifactStore for FsArtifactStore {
         Ok(tokio::task::spawn_blocking(move || path.exists()).await?)
     }
 
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        let path = self.resolve(key)?;
+        Ok(tokio::task::spawn_blocking(move || {
+            std::fs::metadata(&path).ok().map(|m| m.len())
+        })
+        .await?)
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         let path = self.resolve(key)?;
         tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {

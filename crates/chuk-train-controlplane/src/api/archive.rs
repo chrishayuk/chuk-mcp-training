@@ -29,6 +29,15 @@ fn archive_outcome_json(outcome: crate::archive::Outcome) -> serde_json::Value {
         }
         Outcome::AlreadyArchived => serde_json::json!({ "status": "already_archived" }),
         Outcome::NoCheckpoint => serde_json::json!({ "status": "no_checkpoint" }),
+        // Reported as its own status rather than folded into "archived": the
+        // caller asked for the canonical Drive copy and did not get one.
+        Outcome::TooLargeForDrive { step, files } => serde_json::json!({
+            "status": "too_large_for_drive",
+            "step": step,
+            "files": files,
+            "detail": "Promoted to ckpt-final in R2. Drive needs the object in memory \
+                       and this control plane cannot hold a checkpoint-sized one.",
+        }),
     }
 }
 

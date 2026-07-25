@@ -38,6 +38,15 @@ const JSON: &str = "application/json";
 const LOGS_TAIL: u32 = 100_000;
 /// How many recent runs a sweep pass considers.
 const SWEEP_LIMIT: u32 = 200;
+/// The largest object this process will pull into memory to hand to Drive.
+///
+/// `DriveUploader::upload_to_path` takes a `&[u8]`, so reaching Drive means
+/// holding the whole object. The deployed control plane is a shared-cpu-1x with
+/// 256MB and the S3 client materialises the body twice (collect, then to_vec),
+/// so the practical ceiling is far below the machine's nominal memory. 64MiB
+/// leaves room for everything else the process is doing; a checkpoint is an
+/// order of magnitude past it and stops at ckpt-final instead.
+const MAX_DRIVE_INLINE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What one `archive_run` did.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +54,11 @@ pub enum Outcome {
     Archived { step: u64, files: usize },
     AlreadyArchived,
     NoCheckpoint,
+    /// Promoted to ckpt-final, but a file was too large for this process to
+    /// hand to Drive. Deliberately NOT recorded as archived: the bytes are
+    /// durable in R2 but the canonical copy does not exist, and a sweep that
+    /// marked this done would retire the only thing that will ever retry it.
+    TooLargeForDrive { step: u64, files: Vec<&'static str> },
 }
 
 /// The one Drive operation `archive_run` needs — factored out as a trait so
@@ -121,17 +135,41 @@ impl Archiver {
         let ckpt_folder = format!("{run_folder}/ckpt/{CHECKPOINT_DIR_PREFIX}{step}");
         let mut drive_ids: BTreeMap<String, String> = BTreeMap::new();
 
-        // 1. checkpoint files: read the hot copy, promote to ckpt-final (the warm
-        //    R2 cache), and upload to Drive (the canonical copy).
+        // 1. checkpoint files: promote to ckpt-final (the warm R2 cache), then
+        //    upload to Drive (the canonical copy).
+        //
+        //    Promote FIRST, and without the bytes: on S3/R2 that is a
+        //    server-side CopyObject, so a 606MB checkpoint reaches the durable
+        //    tier no matter how little memory this process has. Only the Drive
+        //    leg needs the bytes in hand, and it is the leg that cannot always
+        //    have them.
+        let mut too_large = Vec::new();
         for file in ARCHIVE_FILES {
             let hot_key = keys::checkpoint_file(&run_id.0, step, file);
-            let Ok(bytes) = self.artifacts.get(&hot_key).await else {
-                continue; // optional/expired file — skip it
+            let Ok(Some(bytes_len)) = self.artifacts.size(&hot_key).await else {
+                continue; // optional/expired file, or a backend that cannot say
             };
             let final_key = keys::checkpoint_final_file(&run_id.0, step, file);
             if let Err(e) = self.artifacts.copy(&hot_key, &final_key).await {
                 warn!(run = %run_id.0, %file, error = %e, "promote hot→final failed (continuing)");
             }
+            if bytes_len > MAX_DRIVE_INLINE_BYTES {
+                // Refused rather than attempted. `upload_to_path` takes a
+                // &[u8], so reaching Drive means holding the whole object, and
+                // on a 256MB machine a checkpoint-sized read does not fail with
+                // an error to catch — it takes the process down, and the sweep
+                // that retries it takes it down again on the next tick.
+                warn!(
+                    run = %run_id.0, %file, bytes = bytes_len, limit = MAX_DRIVE_INLINE_BYTES,
+                    "too large to upload to Drive from this control plane; promoted to \
+                     ckpt-final only. Needs a streaming Drive upload, or a bigger machine."
+                );
+                too_large.push(file);
+                continue;
+            }
+            let Ok(bytes) = self.artifacts.get(&hot_key).await else {
+                continue; // vanished between the head and the get
+            };
             let id = self
                 .drive
                 .upload_to_path(&ckpt_folder, file, Some(OCTET), &bytes)
@@ -142,6 +180,15 @@ impl Archiver {
         self.store
             .set_checkpoint_location(run_id, step, CheckpointLocation::R2Final)
             .await?;
+
+        // The warm tier is done and recorded above, which is the part that
+        // survives the hot tier expiring. Stop here rather than uploading logs
+        // and metrics beside a checkpoint that is not there — a Drive folder
+        // holding a run's logs and no weights invites exactly the wrong
+        // conclusion about what was preserved.
+        if !too_large.is_empty() {
+            return Ok(Outcome::TooLargeForDrive { step, files: too_large });
+        }
 
         // 2. logs → logs.txt
         let logs = self.store.tail_logs(run_id, LOGS_TAIL).await.unwrap_or_default();
@@ -366,6 +413,49 @@ mod tests {
         let outcome = archiver.archive_run(&run, false).await.expect("archive_run");
         assert_eq!(outcome, Outcome::NoCheckpoint);
         assert!(drive.uploads().is_empty(), "no checkpoint means nothing to upload");
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_too_big_to_hold_reaches_r2_final_and_is_not_called_archived() {
+        let drive = Arc::new(FakeDrive::default());
+        let (archiver, store, artifacts) = test_env(drive.clone()).await;
+        let run = new_run(&store, "huge-ckpt").await;
+        let step = 7u64;
+
+        store
+            .record_checkpoint(&run, step, "ckpt-hot/x/step_7", "hash", &CheckpointMeta::default())
+            .await
+            .expect("record_checkpoint");
+        artifacts
+            .put(&keys::checkpoint_file(&run.0, step, CHECKPOINT_META_FILE), b"{}".to_vec())
+            .await
+            .expect("seed meta");
+        // Genuinely over the limit, through the store's own put/size path
+        // rather than a stubbed size -- the guard reads what the backend
+        // reports, so the test should too.
+        let model_key = keys::checkpoint_file(&run.0, step, CHECKPOINT_MODEL_FILE);
+        let oversized = vec![0u8; (MAX_DRIVE_INLINE_BYTES + 1) as usize];
+        artifacts.put(&model_key, oversized).await.expect("seed oversized model");
+
+        let outcome = archiver.archive_run(&run, false).await.expect("archive_run");
+        assert_eq!(
+            outcome,
+            Outcome::TooLargeForDrive { step, files: vec![CHECKPOINT_MODEL_FILE] }
+        );
+
+        // The warm tier happened -- CopyObject needs no memory...
+        let ckpt = store.latest_checkpoint(&run).await.unwrap().expect("checkpoint");
+        assert_eq!(ckpt.location, CheckpointLocation::R2Final);
+        // ...and the run is NOT recorded as archived, so a later pass retries.
+        assert!(ckpt.archived_at.is_none(), "a run with no weights on Drive is not archived");
+        assert!(
+            !drive.uploads().iter().any(|u| u.name == CHECKPOINT_MODEL_FILE),
+            "the oversized model must not be attempted, not merely fail"
+        );
+        assert!(
+            !drive.uploads().iter().any(|u| u.name == LOGS_NAME),
+            "logs beside absent weights invite the wrong conclusion about what was kept"
+        );
     }
 
     #[tokio::test]

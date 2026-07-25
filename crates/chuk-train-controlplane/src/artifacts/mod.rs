@@ -55,8 +55,19 @@ pub trait ArtifactStore: Send + Sync {
     /// Write `bytes` at `key` (overwrites); returns the durable storage uri.
     async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<String>;
     /// Read the bytes at `key`.
+    ///
+    /// The whole object, in memory. Callers that may face a checkpoint-sized
+    /// object must ask [`size`](ArtifactStore::size) first: the control plane
+    /// runs on a 256MB machine and a 606MB checkpoint is not a slow `get`, it
+    /// is an impossible one.
     async fn get(&self, key: &str) -> Result<Vec<u8>>;
     async fn exists(&self, key: &str) -> Result<bool>;
+    /// The size of the object at `key` without fetching it, when the backend
+    /// can answer cheaply (a HEAD). `None` means "cannot say", which a caller
+    /// must treat as "may be enormous" rather than as zero.
+    async fn size(&self, _key: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Delete the object at `key`. Idempotent — a missing key is not an error
     /// (so the retention sweep can re-run safely after R2 lifecycle beat it).
     async fn delete(&self, key: &str) -> Result<()>;

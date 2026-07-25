@@ -203,6 +203,18 @@ impl ArtifactStore for S3ArtifactStore {
             .is_ok())
     }
 
+    async fn size(&self, key: &str) -> Result<Option<u64>> {
+        let head = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .with_context(|| format!("s3 head {key}"))?;
+        Ok(head.content_length().map(|n| n.max(0) as u64))
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         // DeleteObject is idempotent on S3/R2 (missing key still returns 2xx).
         self.client
