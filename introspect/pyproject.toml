@@ -10,8 +10,21 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "coverage>=7.15.2",
     "pytest>=8",
 ]
+
+# The pulse tier is CPU-only in tests (and CI has no GPU), but PyPI's linux
+# torch wheel drags in the whole CUDA stack — gigabytes per CI run for kernels
+# nothing here executes. Take the CPU build on linux; macOS resolves from PyPI
+# as before, so local dev on the Mac is unchanged.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [build-system]
 requires = ["hatchling"]
@@ -22,3 +35,8 @@ packages = ["src/chuk_introspect"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+# Measure the package only — see scripts/check_coverage_py.py on why test files
+# are not counted here (unlike the Rust side).
+source = ["chuk_introspect"]

@@ -341,18 +341,19 @@ replacing them, and will self-manage once its token gains lifecycle permission.)
 ```bash
 cargo test --workspace          # unit + integration; the #[ignore]d live tests stay skipped
 cargo clippy --workspace --all-targets
+cd mcp && uv run pytest         # the MCP tool surface
+cd introspect && uv run pytest  # the capture library (CPU torch)
 ```
 
-**Every file in the Rust workspace holds ≥90% line coverage** — enforced per
-file by `scripts/check_coverage.py` in CI, with **no allowlist** (2026-07-25:
-the last six exempted files were paid down). The only structural exclusions are
-`src/main.rs` (env + serve loop, no logic) and `examples/`; the reason for each
-lives in the script, not in CI config.
+**Every file holds ≥90% line coverage — Rust and Python, with no allowlist.**
+Two gates, same threshold and same policy: `scripts/check_coverage.py` reads
+cargo-llvm-cov's JSON, `scripts/check_coverage_py.py` reads coverage.py's. The
+only structural exclusions are `src/main.rs` (env + serve loop, no logic) and
+`examples/`; the reason for each lives in the script, not in CI config.
 
-The two Python packages are **not** gated yet: `mcp/` has no test suite at all,
-and `introspect/`'s tests exist but no CI job runs them (the workflow is
-cargo-only). That's the open gap in the house rule — see `ROADMAP.md`'s
-hardening backlog. To reproduce the Rust gate locally:
+One deliberate asymmetry: coverage.py measures the package only, so Python test
+files aren't counted, while llvm-cov counts Rust test code as covered lines.
+Source-only is the stricter reading. To reproduce the Rust gate locally:
 
 ```bash
 cargo llvm-cov clean --workspace        # stale profile data silently merges otherwise
@@ -361,6 +362,14 @@ cargo llvm-cov --no-report --workspace
 CHUK_TRAIN_STORE=postgresql://postgres:test@localhost:5432/chuktest \
   cargo llvm-cov --no-report -p chuk-train-controlplane -- pg_live --ignored
 cargo llvm-cov report --json | python3 scripts/check_coverage.py
+```
+
+…and the Python one:
+
+```bash
+cd mcp   # or introspect
+uv run coverage run -m pytest
+uv run coverage json -o - | python3 ../scripts/check_coverage_py.py mcp
 ```
 
 Conventions worth knowing before adding tests:
@@ -384,13 +393,19 @@ Conventions worth knowing before adding tests:
 - **Process-global env vars take a lock.** Tests that mutate shared env
   (`CHUK_TRAIN_S3_*`, `CHUK_EXPERIMENTS_*`) go through `lock_s3_env()` /
   `lock_experiments_env()` so cargo's default parallelism can't interleave them.
+  On the Python side an autouse fixture blanks `CHUK_TRAIN_URL` /
+  `CHUK_TRAIN_API_TOKEN` for every test: `client.py` calls `load_dotenv()` at
+  import, so without it a test would inherit this repo's own `.env` and aim at
+  the **production** control plane with a real token.
 - **Deterministic timings.** No sleeping out production constants: the lease
   manager's destroy-verification window is injected (`VerifyPolicy`) and reaper
   thresholds come from `Config`.
 
-CI (`.github/workflows/ci.yml`) runs clippy, the test suite (plus the Postgres
-adapter against a `postgres:16` service), the coverage gate, and the worker
-target matrix; a green push to `main` auto-deploys both Fly apps.
+CI (`.github/workflows/ci.yml`) runs clippy, the Rust test suite (plus the
+Postgres adapter against a `postgres:16` service), both coverage gates, the
+Python suites, and the worker target matrix; a green push to `main` auto-deploys
+both Fly apps. The deploy is gated on the Python job too — it ships the hosted
+MCP app, so a broken tool surface must not reach production.
 
 ## Current limits (deliberate — see spec §14)
 

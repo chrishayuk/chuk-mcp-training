@@ -2,6 +2,12 @@
 **/__pycache__/
 *.py[cod]
 .venv/
+# Python test/coverage artifacts (the gate reads them, nothing commits them).
+.coverage
+.coverage.*
+.pytest_cache/
+htmlcov/
+coverage.json
 *.db
 *.db-shm
 *.db-wal

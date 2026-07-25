@@ -117,14 +117,15 @@ the deployed `chuk-datasets.fly.dev`.
 registry as results. See `chuk-introspect-spec.md`.
 
 **Engineering bar:** clippy clean (`--all-targets`) and **≥90% line coverage on every
-file**, gated per file in CI (`scripts/check_coverage.py`) with no allowlist as of
-2026-07-25; `src/main.rs` and `examples/` are the only structural exclusions. Checks that
-need third-party credentials CI can't hold (R2, Drive, chuk-experiments-server) stay
-`#[ignore]`d in `tests.rs` siblings — excluded from the report rather than counted as
-gaps. Everything else is tested against loopback fakes at the socket, including the worker
-websocket and the S3/Drive/experiments clients; the Postgres adapter runs for real against
-a CI service container. The bar is **Rust-only today**: the Python MCP package has no test
-suite, and `chuk_introspect`'s tests aren't wired into CI — the open gap in the rule.
+file, across the whole tree** — Rust gated by `scripts/check_coverage.py`, Python by
+`scripts/check_coverage_py.py`, both with no allowlist as of 2026-07-25. `src/main.rs`
+and `examples/` are the only structural exclusions. Checks that need third-party
+credentials CI can't hold (R2, Drive, chuk-experiments-server) stay `#[ignore]`d in
+`tests.rs` siblings — excluded from the report rather than counted as gaps. Everything
+else is tested against loopback fakes at the socket: the worker websocket, the
+S3/Drive/experiments clients, and the MCP tool surface against a fake control plane; the
+Postgres adapter runs for real against a CI service container. The deploy job is gated on
+the Python suite as well, since it ships the hosted MCP app.
 
 ---
 
@@ -823,15 +824,17 @@ without renting anything. No dollar leaves the building until M2/E2.
 M2 before M3 deliberately: **cleanup is trusted before packing makes leases busy.**
 
 **Engineering bar.** Every source file holds **≥90% line coverage**, gated per file in CI
-with no allowlist, alongside clippy `--all-targets` and the wire/worker lexical guards.
-Two structural exclusions only (`src/main.rs`, `examples/`), each justified in
-`scripts/check_coverage.py` rather than in CI config. Tests exercise real seams: loopback
-HTTP fakes for every third-party client (Drive, chuk-experiments-server, S3/R2, Google
-sign-in) and a real socket for the worker websocket, so what is asserted is the wire shape
-actually produced. Checks that need third-party credentials are `#[ignore]`d, kept in
-`tests.rs` siblings, and excluded from the coverage report — CI cannot run them, so they
-are recorded as a manual step, never counted as coverage. Where a real dependency *can* be
-stood up in CI it is: the Postgres adapter runs against a throwaway service container.
+with no allowlist — Rust *and* Python — alongside clippy `--all-targets` and the
+wire/worker lexical guards. Two structural exclusions only (`src/main.rs`, `examples/`),
+each justified in `scripts/check_coverage.py` rather than in CI config. Tests exercise
+real seams: loopback HTTP fakes for every third-party client (Drive,
+chuk-experiments-server, S3/R2, Google sign-in), a real socket for the worker websocket,
+and a fake control plane for the MCP tools — so what is asserted is the wire shape
+actually produced, on both sides of the REST boundary. Checks that need third-party
+credentials are `#[ignore]`d, kept in `tests.rs` siblings, and excluded from the coverage
+report — CI cannot run them, so they are recorded as a manual step, never counted as
+coverage. Where a real dependency *can* be stood up in CI it is: the Postgres adapter runs
+against a throwaway service container.
 
 ---
 

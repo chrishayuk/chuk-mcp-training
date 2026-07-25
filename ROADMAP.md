@@ -459,18 +459,19 @@ Things we've hit or know are soft, roughly by priority:
   provision → worker boots → joins with its bound `cj_` token → fleet connected.
 - **Observability** — structured request logging, a `/metrics` endpoint, orphan/gate
   alerting beyond log lines.
-- **Tests** — every **Rust** file now clears the ≥90% per-file line gate with no
-  allowlist (2026-07-25): the agent↔CP handshake + message loop is driven over a real
-  websocket against a real axum server, the lease state machine (clock, drain, T-0,
-  reconcile, idle reaper) against a scriptable provider, and Drive / the experiments
-  mirror / S3-R2 / Google sign-in against loopback fakes. Still outstanding:
-  - **Neither Python package is gated.** `mcp/` ships 34 tools with **no `tests/` dir
-    at all**, and `introspect/`'s 17 tests exist but **no CI job runs them** — the
-    workflow is cargo-only. So the ≥90% house rule holds everywhere except the surface
-    agents actually call and the library that runs inside every trainer. `mcp/` is a
-    thin REST client, so the shape is cheap: a fake CP (the same loopback pattern as
-    the Rust side) plus schema/envelope assertions per tool. Highest-value remaining
-    test gap; a `pytest` job for both packages is the smaller half of it.
+- **Tests** — the ≥90% per-file line gate now holds across the **whole tree**, Rust and
+  Python, with no allowlist (2026-07-25). Rust: the agent↔CP handshake + message loop
+  driven over a real websocket against a real axum server, the lease state machine
+  (clock, drain, T-0, reconcile, idle reaper) against a scriptable provider, and Drive /
+  the experiments mirror / S3-R2 / Google sign-in against loopback fakes. Python (same
+  day): `mcp/` went from **no tests at all** to 77 covering all 34 tools at 100% per
+  file, driven against a loopback fake control plane so the assertions are on the REST
+  calls really made; `introspect/` went from 17 tests **never run by CI** to 36 in a
+  gated job, with `pulse.py` 89.5% → 96.3% (the untested paths were the ones a real
+  trainer takes: `model.layers`/`lm_head` discovery and tuple-returning blocks, plus
+  the crash-isolation promises). `scripts/check_coverage_py.py` is the Python gate;
+  the `python` CI job runs both suites and `deploy` now needs it, since that deploy
+  ships the hosted MCP app. Still outstanding:
   - A multi-worker scheduling integration test (packing/assignment under contention).
   - The live round-trip tests (Drive, R2 lifecycle, experiments-server) stay
     `#[ignore]`d in `tests.rs` siblings — CI can't hold their credentials, so they
@@ -478,3 +479,11 @@ Things we've hit or know are soft, roughly by priority:
     counted as gaps. (Postgres is the exception: `pg_live` is `#[ignore]`d but CI
     runs it against a throwaway `postgres:16` service, so the adapter is genuinely
     covered.)
+  - Two real defects the Python gating surfaced, both now fixed: `register_gate` with
+    an out-of-vocabulary action **raised straight out of the tool**, breaking the
+    envelope pattern's "tools never raise" promise (it now returns a `bad_action`
+    envelope naming the valid actions); and the MCP test suite inherited the repo's
+    own `.env` through `client.py`'s import-time `load_dotenv()`, so an under-specified
+    test would have pointed at the **production** control plane with a live token — an
+    autouse fixture blanks both vars now. Same `.env`-autoload class of bug as the two
+    caught during the chuk-datasets live proof.
