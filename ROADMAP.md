@@ -4,6 +4,107 @@ Status of `chuk-mcp-training` against the spec (`docs/specs/chuk-mcp-training-sp
 plus the cross-cutting work that isn't a single milestone. Milestones are gated by the
 proving experiments E0–E5 (spec §15): a milestone isn't done until its E is green.
 
+## Worker hardening is the critical path (2026-07-27)
+
+**Status: open — four of the five below. Three cost GPU time, and the control plane
+detected none of them.**
+
+Everything the control plane knows about a worker arrives as a claim the worker makes
+about itself, and in five days every one of those claims has been observed **true in
+form and false in substance**:
+
+| observed | the claim | what was actually true | |
+|---|---|---|---|
+| 07-25 | `stop_run` returned `cancelled`, exit −15 | the child still held 12.88 GB of a 14.56 GB card | open |
+| 07-25 | ten `running` events for one run | a crash loop that two `stop_run` calls could not reach | open |
+| 07-25 | `collected` on every checkpoint | nothing had been ingested; every checkpoint was lost | ✅ fixed |
+| 07-26 | heartbeat every 2.9 s, `connected` | the runner was dead; 70 assignment cycles in 103 min | open |
+| 07-26 | cell minted with `lease_min=240` | no lease exists control-plane side; the worker ran 4.9 h | open |
+
+The shared shape is not "the worker is buggy". It is that **the worker reports the
+intent of a subsystem rather than the state of it**, and the control plane has no
+second source for any of it. A cancel reports that a signal was sent, not that a
+process died. A heartbeat reports that a thread is scheduled, not that work can be
+claimed. `collected` reported that an upload was attempted, not that bytes landed. In
+every case the honest signal was available on the worker and nobody asked for it.
+
+Row 3 is the one already closed, and it is the template: the fix was not more retries
+but **hashing the bytes in the hand that held them** and reporting that instead of
+inferring success from the absence of an error.
+
+Rows 1–2 are written up in full below. Rows 4–5 were observed by the
+tinystories-train-video programme (its roadmap, §0a/§0b) and are new here.
+
+### Runner death is invisible: a healthy heartbeat over a dead executor
+
+Two seconds after one run completed, the next was assigned to the same worker and
+never started. The control plane cycled it `assigned` → `assignment_timed_out` →
+`queued` → `assigned` — **seventy times over 103 minutes** on a strict ~90-second
+period — while the worker heartbeated every 2.9 seconds throughout. Telemetry from the
+middle of it:
+
+```
+gpu_util 0 · gpu_mem_used_bytes 0 · gpu_power_w 11.7 · gpu_temp_c 42 · cpu_util 0.02
+```
+
+The run has **no log lines at all**, so the job never reached the executor. Nothing was
+lost — this is wasted lease, not wasted work — but it took reading 141 lifecycle events
+to see it, because `list_runs` showed `queued`/`assigned`, which reads as *waiting its
+turn*.
+
+The heartbeat is emitted by the session loop; the thing that claims and runs jobs is
+not the thing being pinged. Those are separable and they separated.
+
+### A join-anywhere worker has a deadline nothing enforces
+
+`colab_cell(lease_min=240)` puts `--lease-min 240 --drain-window-min N` on the worker's
+command line and **creates no lease record**, because leases are minted by `provision`
+against a provider and a Colab worker joins instead. So `lease_status` truthfully
+returns `no lease`: the control plane's Drain-at-T-drain and destroy-at-T-0 — the
+"authoritative braces" the worker's own comment defers to — do not exist for this
+worker. Only the worker-side belt does, and in the observed case the belt did not hold
+either: the worker ran 4.9 hours against a stated 4-hour wall.
+
+That is two gaps wearing one symptom. The enforcement gap is a bug. The visibility gap
+is a design hole: a class of worker the fleet now depends on carries a deadline that no
+control-plane-side object represents, so nothing can plan around it, warn about it, or
+avoid scheduling a six-hour run onto forty minutes of remaining Colab.
+
+### The fix, as one workstream
+
+Ordered by cost, and deliberately not one-per-incident — the same three moves close
+most of the table:
+
+1. **Heartbeat the runner, not the process.** The liveness signal must originate in the
+   component that claims and executes jobs, so its death presents as a disconnect
+   rather than as unexplained idleness.
+2. **Prove every transition, don't assume it.** SIGTERM → grace → SIGKILL with
+   *confirmed* process exit and reaping before reporting a kill. `collected` means
+   uploaded (done). An assignment is not accepted until the executor says it started.
+3. **Second-source from telemetry already collected.** Free VRAM in the heartbeat, and
+   refuse assignment to a card that is substantially occupied while claiming idle;
+   `gpu_util 0` on a worker holding an assignment is either a very long fetch or a dead
+   runner, and both deserve a warning. The `sys/*` sampler already produces all of this.
+4. **Circuit breakers, because a retry policy without a bound is a loop.** N consecutive
+   `assignment_timed_out` for a (run, worker) pair ⇒ mark the worker unhealthy and stop
+   assigning. N restarts in a window ⇒ `failed`, not `assigned` again. Cancellation
+   checked *before* respawn, never after. A worker that cannot clear its card drains
+   itself.
+5. **Make it visible.** A run that has timed out its assignment more than once must not
+   render identically to one that is waiting its turn — on the dashboard and in
+   `list_runs`.
+6. **Give join-anywhere workers a lease object.** A self-declared wall the control plane
+   can see, expire, and schedule against, even with no provider behind it.
+
+Sequencing: this belongs as a **worker-hardening milestone in chuk-compute, taken before
+M5 service jobs** (§11 below). M5 multiplies the number of long-lived things one worker
+supervises; adding that on top of a supervisor whose liveness signal is already
+untrustworthy makes every one of these failures harder to see, not easier.
+
+Interim, operationally: after cancelling a training run on Colab, restart the runtime
+rather than the worker cell. If a queue stops advancing, read `run_events` rather than
+`list_runs`, and restart the worker — queued runs re-assign to a fresh one with no loss.
+
 ## Determinism: content-addressed inputs are not bit-reproducible outputs (2026-07-25)
 
 **Status: open by design, but undocumented, which is the actual risk.**
@@ -60,7 +161,8 @@ a specific claim that needs it — "this exact checkpoint is reconstructible fro
 
 ## A cancelled run keeps its GPU memory, and the next run pays for it (2026-07-25)
 
-**Status: open. Cost a run within minutes of being observed.**
+**Status: open. Cost a run within minutes of being observed.** Row 1 of the worker
+hardening table above.
 
 `stop_run` on `EXEC-…-00027` returned cleanly: the control plane recorded `cancelled`,
 exit code −15, and the worker reported the kill. The next run assigned to that worker
@@ -169,11 +271,12 @@ The general lesson is that pre-flight should include the *output* path, not just
 inputs. A `step_0` probe checkpoint written immediately — tiny, seconds in — turns
 this from "discovered at step 1500, forty minutes in" into "discovered before any
 real work". Cheap, and it belongs in the trainer contract rather than in each
-trainer.
+trainer. *Update 2026-07-27: the programme has since implemented it per-trainer, which
+is the outcome this predicted. Folded into* Standardized training rigs *above.*
 
 ## Crash-looping runs are uncancellable and hold their worker (2026-07-25)
 
-**Status: open. Observed live.**
+**Status: open. Observed live.** Row 2 of the worker hardening table above.
 
 A run that dies during startup is restarted by its worker indefinitely. Observed:
 **ten `running` events** for one run over ~30 minutes, and **two `stop_run` calls
@@ -263,17 +366,147 @@ not per seed, and any two runs must share a build to be compared.
 **Keep a replicate set on one device.** Seed variance and device variance are not
 separable after the fact, and a replicate exists precisely to measure the former.
 
+## Standardized training rigs — the contract is re-implemented per programme, and re-implemented wrong (2026-07-27)
+
+**Status: open. The evidence is the first real programme to run on this harness.**
+
+What the harness offers a programme today is an environment-variable contract —
+`$CHUK_CONFIG`, `$CHUK_METRICS`, `$CHUK_CKPT_DIR`, exit 0, "~5 lines to adopt" (spec
+§5.1) — plus two reference units in `examples/`. What tinystories-train-video actually
+built on top of that is three trainers and three shell entrypoints — 1,169 lines of
+Python and 240 of shell — and the parts of it that are *ours* are the parts that went
+wrong.
+
+**The programme discovered the pull toward a rig by itself, and it had nowhere to put
+it.** `train_cells.py` and `train_phase3.py` import `write_harness_ckpt`, `sample`,
+`report_samples`, `val_batches` and `VAL_POSITION_BUDGET` from `train_mathonly` — on
+purpose, with the reasoning stated in the docstring:
+
+> Two arms whose shared machinery has drifted are not comparable, and a copy drifts the
+> moment either is touched.
+
+That instinct is exactly right and it is our gap that it resolved this way: the shared
+rig for a cells arm and a phase-3 arm is a module named after the maths arm.
+
+**Shell has no import, so the entrypoints are literal copy-paste.** All three
+`run_*_unit.sh` set the same `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
+pip-install the same set, export the same `BASE_REPO`/`EXPECT_SHA`, and run the same
+~15-line heredoc that downloads the base checkpoint from the Hub, sha256s it, refuses on
+mismatch, and converts safetensors → a torch `.pt`.
+
+**That heredoc is hand-rolling a field we declare and don't ship.** `artifacts_in` is in
+`domain.rs`, in the MCP model, and accepted at `submit_run` — and it is never staged:
+`train_inputs` (`jobspec.rs`) emits the code unit, the resume checkpoint and dataset
+shards, and nothing else. The worker has hash-verified `InputArtifact` fetching, with a
+content-addressed cache, since the chuk-datasets work. Three shell scripts re-implement
+fetch-and-verify because the field that means precisely that is inert.
+
+### The cost is not tidiness
+
+**None of the three trainers can resume, and a run died at 96% because of it** — cells
+seed 80 reached step 12,000 of ~12,530, Colab dropped the worker, the control plane
+requeued, and the entrypoint started from zero. An hour thrown away, three minutes from
+the end.
+
+`examples/v11-pretrain/train.py` **does** resume from `$CHUK_RESUME_CKPT`. The
+capability is in this repo, it is demonstrated, and it did not transfer — because
+transferring it means reading an example and re-typing it correctly, per programme,
+per trainer, with no failure mode until the day the worker drops.
+
+### And the reference itself is weaker than the milestone table reads
+
+`CHECKPOINT_OPTIM_FILE = "optim.pt"` is declared in `chuk-train-proto`, is reasoned
+about by the archiver ("resume-only + large"), and **is written by nothing**.
+`v11-pretrain` opts out explicitly: *"the harness resume path reloads weights (fresh
+optimizer), so we skip optim.pt"*.
+
+So E1's resume test proved **slice continuity** — the run finishes — and not **state
+continuity**. On resume the reference restarts AdamW from zero moments and re-enters the
+data stream at `seed + step`, which is a *different* stream rather than a continuation
+of the old one. It gets away with it because `v11-pretrain` runs a constant LR and has
+no schedule to lose; a real midtrain anneals, and every trainer in the programme does.
+
+A resumed run is therefore not the run it would have been, and nothing in the record
+says so, while `submit_run`'s docstring tells the caller a run "resumes from its last
+checkpoint if the worker is lost mid-run". Either make that true or say what it means.
+
+This is the same failure class as everything in the worker-hardening section above: a
+mechanism reports success for the part it implements, and the caller reads it as success
+for the property they wanted.
+
+### What to build: a normative contract, and an optional rig
+
+Two things, deliberately separate — a programme must be able to bring its own rig.
+
+**1. The contract becomes normative and complete** (this part everyone pays). Today it
+specifies env vars and a directory layout. It should also specify:
+
+- **Checkpoint completeness** — `optim.pt` and scheduler/RNG state as part of what a
+  *resumable* checkpoint is, not an optional extra. Note this collides with the 256 MB
+  control plane: optimizer state is ~2× the model, which is another reason that machine
+  is on the list.
+- **Resume semantics, including the negative space** — what is restored, what is not,
+  and a run record that distinguishes "resumed with full state" from "resumed weights
+  only" so a curve is never silently spliced from two different optimizers.
+- **The lineage a checkpoint must carry to be publishable** — `tokenizer_hash`, base
+  repo + verified sha, corpus identity, seed, run id. The programme learned this the
+  expensive way: seed 80's 15 rescued checkpoints are scientifically fine and
+  *unpublishable*, because the trainer wrote five meta fields and none of them was a
+  join. The pattern is already proven on our side — `complete_meta` stamps
+  `dataset_sha`/`plan_sha` from the *resolved* identity rather than a trainer-supplied
+  guess. Extend that: identity the control plane resolved should be stamped by the
+  control plane, not asked of the trainer.
+- **The `step_0` preflight probe** — already argued for under *silent checkpoint loss*
+  below, and the programme has since implemented it per-trainer. It belongs here.
+- **The determinism-relevant environment** — torch/cuDNN version, driver, GPU model,
+  TF32 state, per the determinism section above. Nothing about that is programme-specific.
+
+**2. `chuk-train-rig`: a reference implementation of the contract**, vendored into code
+units at build time exactly as `chuk_introspect` already is — that mechanism exists and
+is proven (I0/EI0). Roughly: `Rig.resume() -> State`, `Rig.checkpoint(model, opt, sched,
+step, tokens, extra)`, `Rig.metric(k, v, step)`, `Rig.preflight()`, with lineage stamped
+from the environment the control plane already sets. Import it and resume is free;
+decline it and you still owe the contract.
+
+**The entrypoint preamble is the other half**, and it is mostly a matter of finishing
+`artifacts_in`: staging the base checkpoint as a hash-verified input deletes the heredoc
+from every unit that has one, and moves the sha check from a shell string comparison
+into the same verified-fetch path datasets already use.
+
+### What the rig must not own
+
+The boundary is sharp and worth writing down before anyone crosses it: **the rig owns
+durability, identity and reporting; the programme owns anything that changes gradients.**
+Batch composition, the model, the schedule, the corpus. `train_mathonly.py` caps
+*validation* batches by position budget and leaves the training batcher deliberately
+untouched, with the reason in a comment — batch composition affects gradients, which
+changes the experiment. A rig that helpfully standardized batching would silently change
+results across every programme that adopted it, which is a worse outcome than the
+duplication it removed.
+
+### Why now
+
+The second programme already exists in miniature — three arms in one repo, sharing
+machinery through a module named after one of them — and the drift that arrangement was
+written to prevent has already been paid for once. Doing this after two more programmes
+have each grown their own `write_harness_ckpt` means migrating three incompatible
+checkpoint layouts instead of writing one.
 
 ## Milestones
 
 | # | Scope | Code | Proven | Gate |
 |---|-------|------|--------|------|
 | **M0** | join loop, fleet, shell runs, log streaming | ✅ | ✅ **real Colab T4** (E0) | E0 |
-| **M1** | train: code units, metrics, lineage checkpoints, resume | ✅ | ✅ **real Colab T4** (E1) — trains, R2 checkpoints, resume passed | E1 |
+| **M1** | train: code units, metrics, lineage checkpoints, resume | ✅ | ✅ **real Colab T4** (E1) — trains, R2 checkpoints, resume passed † | E1 |
 | **M2** | leases, drain, provider-verified destroy, reconcile/orphan-kill, ledger | ✅ | 🟡 **mock provider locally** — live Vast pending | E2 |
 | **M3** | packing scheduler (job classes, learned estimates, `submit_batch`, utilization) | ⬜ | — | E3 |
 | **M4** | budget caps, watchdog gates, one-page dashboard | ✅ **code done (2026-07-20)** — caps enforced on provision/extend, watchdog gates checkpoint-then-stop | dashboard live; E4 run pending | E4 |
 | **M5** | sweeps, panel gates, lazarus `load_checkpoint`, dynamics curve, Lambda driver | 🟡 **sweeps done (2026-07-20)**; rest pending | — | E5 |
+
+† **M1's resume is weights-only.** E1 proved *slice continuity* — a bounced run picks up
+and finishes. Optimizer moments, LR-schedule position and data order all restart:
+`optim.pt` is declared in the proto and written by nothing. See *Standardized training
+rigs* above.
 
 ## What's built beyond the milestone list
 
@@ -421,6 +654,19 @@ separable after the fact, and a replicate exists precisely to measure the former
 
 ## Immediate next steps
 
+**Ahead of everything still numbered below, as of 2026-07-27:**
+
+- **A. Worker hardening**, as the single workstream described at the top of this file —
+  runner-sourced liveness, proved transitions, telemetry as a second source, circuit
+  breakers, and a lease object for join-anywhere workers. Four observed failures, three
+  of which burned GPU time, and the rig's own reporting is what failed each time.
+- **B. The training-rig contract** — finish `artifacts_in`, make `optim.pt` and resume
+  semantics normative, then ship `chuk-train-rig` as the optional reference
+  implementation. Item 9 and the E-gates all sit downstream of trainers that can survive
+  a dropped worker.
+
+The numbering below is preserved as history; items 9–11 remain the open ones.
+
 1. ~~**Run stop/cancel + resume**~~ ✅ **done (2026-07-19).** `stop_run` signals the run's worker
    (`Cancel` → `JobKilled{Cancel}` → `Cancelled`; a queued or link-gone run finalises directly),
    `resume_run` re-queues a terminal run (train resumes from its latest checkpoint). REST
@@ -552,6 +798,13 @@ agent/MCP-deployment platform never colonizes the rig. Sequencing (spec §11):
   Mac is on. The CP ingests host samples into a pruned `worker_samples` window (latest-per-worker on
   the fleet, per-key series for sparklines); the dashboard's **System** tab renders a graph per
   metric. macmon (Apple-Silicon GPU) + the OOM/thermal gates + packing-util/MFU are the follow-ups.
+- **M4.5 — worker hardening** ⛔ **new, and it precedes M5 (2026-07-27).** Runner-sourced
+  liveness, confirmed process reaping on cancel, free-VRAM in the heartbeat as an
+  assignment gate, restart/assignment-timeout circuit breakers, self-drain for a worker
+  that cannot clear its card, and a lease object for join-anywhere workers. Written up in
+  full at the top of this file. Taken **before** M5 deliberately: service jobs multiply
+  the number of long-lived things one worker supervises, and every failure in that table
+  gets harder to see once a worker holds more than one.
 - **M5 — service jobs** — `ServiceSpec` + registry + `needs` wiring + `Secret` env refs;
   LARQL-on-Mac as the first service, cell-runtime second.
 - **M6 — campaigns + budgets** — `submit_campaign(template, matrix)` fan-out with CP-side spend
@@ -566,6 +819,12 @@ individual "portable agent / telemetry" bullets; the related quick-win *Single-u
 candidate *Requirements-aware assignment* / *generalized bootstrap* items feed into M2/M3.
 
 **Spec gaps beyond the milestone headers**
+- **`artifacts_in` is declared and never staged** (S, 2026-07-27) — the field is in
+  `domain.rs`, in the MCP model, and accepted at `submit_run`, but `train_inputs`
+  (`jobspec.rs`) only ever emits the code unit, the resume checkpoint and dataset shards.
+  Staging it as a hash-verified `wire::InputArtifact` — the path datasets already take,
+  cache and all — is a small change that deletes a copy-pasted base-fetch heredoc from
+  every code unit that has one. See *Standardized training rigs*.
 - **Requirements-aware assignment** (S–M) — `pump()` assigns the oldest queued run to any
   idle worker with no fit check; add `requirements {min_vram_gb, labels}` + priority so a
   16 GB job never lands on a T4. A de-risking down-payment on M3 packing.
@@ -691,6 +950,9 @@ unmistakable — the harness reports **observations, never conclusions**.*
 
 Things we've hit or know are soft, roughly by priority:
 
+- **Worker liveness and cancellation** — top of the list, and pulled out into its own
+  section at the top of this file rather than left as bullets here, because the four
+  failures share one cause and want one fix.
 - ~~**R2 lifecycle rules**~~ ✅ set on the bucket (2026-07-21, via wrangler): `ckpt-hot/`
   expires 1 day, `ckpt-final/` 30 days — hot copies now genuinely auto-expire. Remaining
   nit: the CP's own S3 token still lacks bucket-lifecycle permission, so the boot-time
