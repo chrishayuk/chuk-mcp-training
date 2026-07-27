@@ -288,6 +288,11 @@ class WorkerInfo(BaseModel):
     last_seen: float
     heartbeat_age_s: float
     lease: "Lease | None" = None
+    # Assignments this worker took and never confirmed with a start. A dead
+    # executor still heartbeats and still reports no current run, so without
+    # this an agent reading `fleet` cannot tell a healthy idle worker from one
+    # the scheduler has stopped assigning to.
+    assign_failures: int = 0
 
 
 class RunSummary(BaseModel):

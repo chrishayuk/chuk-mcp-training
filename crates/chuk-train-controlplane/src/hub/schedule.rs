@@ -183,13 +183,26 @@ impl Hub {
             if summary.updated_at > cutoff {
                 continue;
             }
-            warn!(
-                run = %summary.id.0, worker = ?summary.worker_id,
-                "assignment never confirmed; requeueing"
-            );
             self.grants.revoke_run(&summary.id);
+            // Charge the failure to the worker before releasing it, so the
+            // `pump` at the end of this sweep already sees the new count. A
+            // worker that reaches the limit is refused further assignments by
+            // `eligible_for_assignment` until it proves its executor is alive.
+            let mut failures = 0;
             if let Some(worker_id) = &summary.worker_id {
+                failures = self.store.record_assign_failure(worker_id).await?;
                 self.store.set_worker_run(worker_id, None).await?;
+            }
+            if failures >= MAX_CONSECUTIVE_ASSIGN_FAILURES {
+                warn!(
+                    run = %summary.id.0, worker = ?summary.worker_id, failures,
+                    "assignment never confirmed; requeueing and quarantining worker"
+                );
+            } else {
+                warn!(
+                    run = %summary.id.0, worker = ?summary.worker_id, failures,
+                    "assignment never confirmed; requeueing"
+                );
             }
             self.store
                 .transition(
@@ -197,7 +210,13 @@ impl Hub {
                     RunState::Queued,
                     None,
                     None,
-                    serde_json::json!({ "reason": "assignment_timed_out" }),
+                    // The count rides on the event so a run cycling through
+                    // dispatches is distinguishable from one waiting its turn
+                    // without reading the whole lifecycle history.
+                    serde_json::json!({
+                        "reason": "assignment_timed_out",
+                        "worker_assign_failures": failures,
+                    }),
                 )
                 .await?;
         }
@@ -247,10 +266,33 @@ impl Hub {
     }
 }
 
-/// Whether an idle connected worker may be handed a queued run. It must be free
-/// (no current run), not draining toward its lease wall (spec §4), and not
-/// unreachable — a worker silent past the heartbeat timeout gets no new work
-/// (spec §7) so we never assign to a frozen tab.
+/// Whether an idle connected worker may be handed a queued run.
+///
+/// The first three conditions are the original ones: free (no current run), not
+/// draining toward its lease wall (spec §4), and not unreachable — a worker
+/// silent past the heartbeat timeout gets no new work (spec §7), so we never
+/// assign to a frozen tab.
+///
+/// The last two exist because *all three of those can hold while the worker is
+/// incapable of running anything*, which is how the fleet lost an afternoon
+/// twice in two days:
+///
+///   - **A dead executor still heartbeats.** The liveness signal comes from the
+///     session loop, not from the component that claims jobs, so a worker whose
+///     runner has died looks identical to a working one — free, fresh, eligible,
+///     forever. [`Self::reap_stuck_assignments`] requeues its assignment every
+///     ~90s and `pump` hands it straight back. Counting those failures is what
+///     makes the requeue a retry policy instead of a loop.
+///   - **A cancelled run's process outlives the cancel.** `stop_run` reports the
+///     kill, the worker reports it too, and 12.88 GB of the card stays held; the
+///     next run dies at its first allocation for a reason that has nothing to do
+///     with it. The card's own telemetry knew, and nobody asked.
+///
+/// Both are the same mistake — trusting a claim about intent as a report of
+/// state — and both are refused here rather than at their source, because this
+/// is the one place that decides whether a worker gets work. The underlying
+/// faults still want fixing (see ROADMAP, *Worker hardening*); this stops them
+/// consuming the fleet in the meantime.
 pub(super) fn eligible_for_assignment(worker: &WorkerInfo, unreachable_after_s: f64) -> bool {
     worker.current_run.is_none()
         && !worker
@@ -258,6 +300,23 @@ pub(super) fn eligible_for_assignment(worker: &WorkerInfo, unreachable_after_s: 
             .as_ref()
             .is_some_and(|l| l.state == LeaseState::Draining)
         && worker.heartbeat_age_s <= unreachable_after_s
+        && worker.assign_failures < MAX_CONSECUTIVE_ASSIGN_FAILURES
+        && !card_is_occupied(worker)
+}
+
+/// Whether this worker's GPU is substantially in use while it claims to be idle.
+///
+/// Reads the latest `sys/gpu_mem_util` sample, which the sampler emits as a
+/// fraction and omits entirely when the card reports no total. A worker with no
+/// GPU telemetry — never reported, CPU-only host, `nvidia-smi` absent — is **not**
+/// gated: absent evidence is not evidence of a busy card, and refusing on it
+/// would strand every worker whose telemetry is merely late.
+fn card_is_occupied(worker: &WorkerInfo) -> bool {
+    worker
+        .telemetry
+        .as_ref()
+        .and_then(|t| t.get(SYS_GPU_MEM_UTIL))
+        .is_some_and(|used| *used > BUSY_GPU_MEM_UTIL)
 }
 
 /// The `name@sha256:<content_sha>` lineage string `CheckpointMeta.datasets`

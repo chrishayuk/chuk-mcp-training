@@ -29,11 +29,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result};
 use chuk_compute_wire as wire;
+use chuk_compute_wire::SYS_GPU_MEM_UTIL;
 use chuk_train_proto::{
     keys, CheckpointMeta, EventKind, GateAction, GateInfo, Hardware, LeaseState, RunId, RunRecord, RunSpec,
     RunState, TrainSpec, WorkerId, WorkerInfo, WorkerState, ASSIGNMENT_STUCK_TIMEOUT,
-    CHECKPOINT_DIR_PREFIX, CHECKPOINT_META_FILE, CHECKPOINT_MODEL_FILE, EXIT_CODE_AGENT_ERROR,
-    EXIT_CODE_CANCELLED, GATE_SCOPE_RUN, HEARTBEAT_PREEMPT_TIMEOUT, HEARTBEAT_TIMEOUT,
+    BUSY_GPU_MEM_UTIL, CHECKPOINT_DIR_PREFIX, CHECKPOINT_META_FILE, CHECKPOINT_MODEL_FILE,
+    EXIT_CODE_AGENT_ERROR, EXIT_CODE_CANCELLED, GATE_SCOPE_RUN, HEARTBEAT_PREEMPT_TIMEOUT,
+    HEARTBEAT_TIMEOUT, MAX_CONSECUTIVE_ASSIGN_FAILURES,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};

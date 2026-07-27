@@ -71,6 +71,16 @@ async def test_fleet_lists_workers_with_a_count(cp, tools) -> None:
     assert "message" not in envelope, "a non-empty list needs no hint"
 
 
+async def test_fleet_surfaces_a_worker_that_is_not_starting_its_assignments(cp, tools) -> None:
+    # A dead executor still heartbeats and still reports no current run, so an
+    # agent reading `fleet` sees an idle worker unless this count comes through.
+    cp.on("GET", API_FLEET, [{**f.WORKER, "assign_failures": 3}])
+    assert data(await tools["fleet"]())[0]["assign_failures"] == 3
+    # And a control plane that predates the field still parses (it defaults).
+    cp.on("GET", API_FLEET, [f.WORKER])
+    assert data(await tools["fleet"]())[0]["assign_failures"] == 0
+
+
 async def test_an_empty_fleet_says_what_to_do_about_it(cp, tools) -> None:
     cp.on("GET", API_FLEET, [])
     envelope = await tools["fleet"]()

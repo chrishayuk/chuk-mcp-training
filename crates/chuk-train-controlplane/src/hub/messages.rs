@@ -94,6 +94,14 @@ impl Hub {
                 // leave a window where a concurrent JobExited/JobKilled lands
                 // between the two, so the liveness check and the write must be
                 // one atomic store operation (transition_if_live), not two.
+                // Whatever the run's own state turns out to be, the worker has
+                // just proven the thing its heartbeat cannot: its executor
+                // received an assignment and started it. That is the only
+                // evidence that clears a quarantine, so it is recorded even for
+                // a replayed/stale start — the claim about the *worker* is true
+                // either way, and leaving a live worker quarantined on a
+                // technicality strands it.
+                self.store.clear_assign_failures(worker_id).await?;
                 if self
                     .store
                     .transition_if_live(&run_id, RunState::Running, Some(worker_id))

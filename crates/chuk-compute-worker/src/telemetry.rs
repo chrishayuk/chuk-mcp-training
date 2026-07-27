@@ -21,20 +21,19 @@ use tokio::process::Command;
 /// metrics. The control plane keys ingestion off the absent `job_id`; the prefix
 /// keeps the two legible on a dashboard, and the test below holds the keys to it.
 #[cfg(test)]
-const SYS_PREFIX: &str = "sys/";
+use chuk_compute_wire::SYS_METRIC_PREFIX as SYS_PREFIX;
 
-// Metric keys (each already prefixed). Utilisations are fractions in `[0, 1]`;
-// byte counts are raw bytes; temperature is Celsius; power is watts.
-const CPU_UTIL: &str = "sys/cpu_util";
-const MEM_USED_BYTES: &str = "sys/mem_used_bytes";
-const MEM_TOTAL_BYTES: &str = "sys/mem_total_bytes";
-const MEM_UTIL: &str = "sys/mem_util";
-const GPU_UTIL: &str = "sys/gpu_util";
-const GPU_MEM_USED_BYTES: &str = "sys/gpu_mem_used_bytes";
-const GPU_MEM_TOTAL_BYTES: &str = "sys/gpu_mem_total_bytes";
-const GPU_MEM_UTIL: &str = "sys/gpu_mem_util";
-const GPU_TEMP_C: &str = "sys/gpu_temp_c";
-const GPU_POWER_W: &str = "sys/gpu_power_w";
+// Metric keys, defined in the wire crate rather than here: the control plane
+// reads them (its assignment gate keys off `sys/gpu_mem_util`), so they are a
+// shared vocabulary and not this sampler's private business. Aliased to short
+// local names so the insert sites below stay readable.
+use chuk_compute_wire::{
+    SYS_CPU_UTIL as CPU_UTIL, SYS_GPU_MEM_TOTAL_BYTES as GPU_MEM_TOTAL_BYTES,
+    SYS_GPU_MEM_USED_BYTES as GPU_MEM_USED_BYTES, SYS_GPU_MEM_UTIL as GPU_MEM_UTIL,
+    SYS_GPU_POWER_W as GPU_POWER_W, SYS_GPU_TEMP_C as GPU_TEMP_C, SYS_GPU_UTIL as GPU_UTIL,
+    SYS_MEM_TOTAL_BYTES as MEM_TOTAL_BYTES, SYS_MEM_USED_BYTES as MEM_USED_BYTES,
+    SYS_MEM_UTIL as MEM_UTIL,
+};
 
 /// `nvidia-smi` and the fields we sample. `nounits` gives bare numbers (util in
 /// %, memory in MiB, temperature in C, power in W) so parsing stays trivial.

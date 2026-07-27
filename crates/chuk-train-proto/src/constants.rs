@@ -57,6 +57,37 @@ pub const HEARTBEAT_REAP_INTERVAL: Duration = Duration::from_secs(30);
 /// Comfortably longer than any real assign round trip, far shorter than
 /// [`HEARTBEAT_PREEMPT_TIMEOUT`] since this backstops a different failure.
 pub const ASSIGNMENT_STUCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Consecutive [`ASSIGNMENT_STUCK_TIMEOUT`] expiries against one worker before
+/// the scheduler stops assigning to it.
+///
+/// Requeueing a stuck assignment without remembering it is a loop, not a retry
+/// policy: a worker whose executor has died still heartbeats, still reports no
+/// current run, and is therefore still eligible — so the next `pump()` hands
+/// the run straight back. Live-observed on Colab (2026-07-26): one run cycled
+/// `assigned → assignment_timed_out → queued` **seventy times over 103
+/// minutes**, on a strict ~90s period, against a worker heartbeating every 2.9s
+/// with `gpu_util 0` throughout. Three strikes is enough to distinguish a dead
+/// runner from a single dropped `AssignJob`, and costs at most ~3 minutes.
+///
+/// Cleared by the only signal that actually proves the executor is alive: a
+/// `JobStarted` (see `hub::messages`). Also cleared on a fresh join, since that
+/// is a new process making the claim.
+pub const MAX_CONSECUTIVE_ASSIGN_FAILURES: u32 = 3;
+/// VRAM occupancy above which a worker claiming to be idle is refused new work.
+///
+/// A cancelled run's process can outlive the cancel that reported success —
+/// live-observed on Colab (2026-07-25): `stop_run` returned `cancelled` with
+/// exit −15, and the next run died at its first forward pass because **12.88 GB
+/// of a 14.56 GB card** was still held by the previous process. The control
+/// plane's record said the card was free.
+///
+/// Half the card is far above anything a genuinely idle worker holds (an empty
+/// CUDA context is tens of MB) and far below the ~88% that failure showed, so
+/// it separates the two without guessing at a workload's footprint. Read from
+/// [`chuk_compute_wire::constants::SYS_GPU_MEM_UTIL`]; a worker that reports no
+/// GPU telemetry at all is not gated, since absent evidence is not evidence of
+/// a busy card.
+pub const BUSY_GPU_MEM_UTIL: f64 = 0.5;
 /// How long the control plane retains a worker's host-telemetry samples
 /// (chuk-compute M4) — the sparkline window; older samples are pruned on write.
 pub const WORKER_SAMPLE_RETENTION: Duration = Duration::from_secs(15 * 60);

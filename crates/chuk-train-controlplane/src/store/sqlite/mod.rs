@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS workers (
   connected    INTEGER NOT NULL DEFAULT 1,
   current_run  TEXT,
   joined_at    REAL NOT NULL,
-  last_seen    REAL NOT NULL
+  last_seen    REAL NOT NULL,
+  assign_failures INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS worker_samples (
   worker_id    TEXT NOT NULL,
@@ -242,6 +243,7 @@ impl SqliteStore {
             "ALTER TABLE runs ADD COLUMN created_by TEXT",
             "ALTER TABLE runs ADD COLUMN sweep_id TEXT",
             "ALTER TABLE users ADD COLUMN experiments_api_key_encrypted TEXT",
+            "ALTER TABLE workers ADD COLUMN assign_failures INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = sqlx::query(stmt).execute(&pool).await;
         }
@@ -342,6 +344,7 @@ fn worker_from_row(row: sqlx::sqlite::SqliteRow) -> Result<WorkerInfo> {
         joined_at: row.get("joined_at"),
         last_seen,
         heartbeat_age_s: ((now() - last_seen) * 10.0).round() / 10.0,
+        assign_failures: row.get::<i64, _>("assign_failures").max(0) as u32,
         // Populated by worker()/fleet() from the leases + telemetry tables.
         lease: None,
         telemetry: None,
@@ -468,6 +471,72 @@ mod tests {
         let fleet = store.fleet().await.expect("fleet");
         let me = fleet.iter().find(|x| x.id == w).expect("worker in fleet");
         assert_eq!(me.telemetry.as_ref().expect("telemetry")["sys/gpu_util"], 0.9);
+    }
+
+    #[tokio::test]
+    async fn a_single_worker_read_carries_telemetry_just_as_the_fleet_read_does() {
+        // The scheduler reads `worker()`, not `fleet()`. When only `fleet` was
+        // populated, the occupied-card gate had nothing to read in production
+        // and would have passed its own unit tests while never firing — the
+        // exact shape of bug the gate exists to catch.
+        let store = mem_store().await;
+        let w = WorkerId("gpu-1".into());
+        store.worker_joined(&w, &[], &Hardware::default()).await.expect("join");
+        assert!(store.worker(&w).await.expect("worker").expect("some").telemetry.is_none());
+
+        store
+            .record_worker_samples(&w, &BTreeMap::from([("sys/gpu_mem_util".to_owned(), 0.1)]))
+            .await
+            .expect("record");
+        store
+            .record_worker_samples(&w, &BTreeMap::from([("sys/gpu_mem_util".to_owned(), 0.88)]))
+            .await
+            .expect("record");
+
+        let got = store.worker(&w).await.expect("worker").expect("some");
+        // The newest sample, not the first, and not the whole series.
+        assert_eq!(got.telemetry.as_ref().expect("telemetry")["sys/gpu_mem_util"], 0.88);
+    }
+
+    #[tokio::test]
+    async fn assign_failures_count_up_and_are_cleared_by_a_start_or_a_join() {
+        let store = mem_store().await;
+        let w = WorkerId("gpu-1".into());
+        store.worker_joined(&w, &[], &Hardware::default()).await.expect("join");
+        async fn failures(store: &SqliteStore, w: &WorkerId) -> u32 {
+            store.worker(w).await.expect("worker").expect("some").assign_failures
+        }
+        assert_eq!(failures(&store, &w).await, 0);
+
+        // Each timed-out assignment returns the new running total.
+        assert_eq!(store.record_assign_failure(&w).await.expect("record"), 1);
+        assert_eq!(store.record_assign_failure(&w).await.expect("record"), 2);
+        assert_eq!(failures(&store, &w).await, 2);
+
+        // A confirmed JobStarted clears it: the executor is demonstrably alive.
+        store.clear_assign_failures(&w).await.expect("clear");
+        assert_eq!(failures(&store, &w).await, 0);
+
+        // So does a fresh join — a restarted runtime must not stay quarantined.
+        store.record_assign_failure(&w).await.expect("record");
+        store.worker_joined(&w, &[], &Hardware::default()).await.expect("rejoin");
+        assert_eq!(failures(&store, &w).await, 0);
+    }
+
+    #[tokio::test]
+    async fn recording_a_failure_against_an_unknown_worker_is_not_an_error() {
+        // The reaper reads a run's `worker_id`, which can name a worker whose
+        // row is gone. That must not abort the sweep and strand the requeue.
+        let store = mem_store().await;
+        let count = store
+            .record_assign_failure(&WorkerId("never-joined".into()))
+            .await
+            .expect("record");
+        assert_eq!(count, 0);
+        store
+            .clear_assign_failures(&WorkerId("never-joined".into()))
+            .await
+            .expect("clear");
     }
 
     #[tokio::test]

@@ -130,7 +130,15 @@ function fleetRow(w){
     const lc=L.state==="draining"?"warn":L.state==="destroyed"?"mut":"good";
     lease=`${esc(L.provider)} · $${fmt(L.price_hr)}/h · ${pill(lc,L.state)} · <span class="num">${fmt(rem,1)}m</span>`;
     if(L.state!=="destroyed")action=`<button class="btn" onclick="event.stopPropagation();teardown('${esc(w.id)}')">teardown</button>`;}
-  const run=w.current_run?`<a href="#/run/${encodeURIComponent(w.current_run)}" class="mono">${esc(String(w.current_run).slice(0,20))}…</a>`:`<span class="empty" style="padding:0">idle</span>`;
+  // A worker that takes assignments and never starts them is free, fresh and
+  // idle-looking — indistinguishable here from a healthy one waiting for work,
+  // which is why the 103-minute assign/timeout loop took 141 events to spot.
+  // Show the count instead: rising means it is failing to start jobs, and the
+  // scheduler stops assigning once it plateaus.
+  const idle=w.assign_failures>0
+    ?`<span class="pill warn" title="assignments taken but never started; the scheduler quarantines the worker once these stop rising">not starting jobs · ${w.assign_failures}</span>`
+    :`<span class="empty" style="padding:0">idle</span>`;
+  const run=w.current_run?`<a href="#/run/${encodeURIComponent(w.current_run)}" class="mono">${esc(String(w.current_run).slice(0,20))}…</a>`:idle;
   const tv=w.telemetry||{},gu=tv["sys/gpu_util"];
   const util=gu!=null
     ?`<div class="fbar" title="GPU ${Math.round(gu*100)}%"><div class="fbfill" style="width:${Math.round(gu*100)}%"></div></div>`

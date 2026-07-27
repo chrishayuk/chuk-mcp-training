@@ -81,20 +81,31 @@ most of the table:
 2. **Prove every transition, don't assume it.** SIGTERM → grace → SIGKILL with
    *confirmed* process exit and reaping before reporting a kill. `collected` means
    uploaded (done). An assignment is not accepted until the executor says it started.
-3. **Second-source from telemetry already collected.** Free VRAM in the heartbeat, and
-   refuse assignment to a card that is substantially occupied while claiming idle;
-   `gpu_util 0` on a worker holding an assignment is either a very long fetch or a dead
-   runner, and both deserve a warning. The `sys/*` sampler already produces all of this.
-4. **Circuit breakers, because a retry policy without a bound is a loop.** N consecutive
-   `assignment_timed_out` for a (run, worker) pair ⇒ mark the worker unhealthy and stop
-   assigning. N restarts in a window ⇒ `failed`, not `assigned` again. Cancellation
-   checked *before* respawn, never after. A worker that cannot clear its card drains
-   itself.
-5. **Make it visible.** A run that has timed out its assignment more than once must not
-   render identically to one that is waiting its turn — on the dashboard and in
-   `list_runs`.
+3. ~~**Second-source from telemetry already collected.**~~ ✅ **done (2026-07-27).** The
+   scheduler refuses a worker whose card is more than half occupied while it claims to
+   be idle, reading the `sys/gpu_mem_util` the sampler already emits. Absent GPU
+   telemetry never gates — a worker that has not reported is not a busy one. Still open
+   here: `gpu_util 0` while *holding* an assignment as its own warning.
+4. ~~**Circuit breakers, because a retry policy without a bound is a loop.**~~
+   🟡 **half done (2026-07-27).** Consecutive `assignment_timed_out` expiries are now
+   counted against the worker, and at 3 the scheduler stops assigning to it; only a
+   confirmed `JobStarted` (or a fresh join) clears the count, because a heartbeat is
+   precisely the signal that was lying. Still open: the **restart budget** for
+   crash-looping runs, cancellation checked *before* respawn, and a worker that cannot
+   clear its card draining itself.
+5. ~~**Make it visible.**~~ ✅ **done (2026-07-27).** The count is on `WorkerInfo`, so it
+   rides the fleet API and the MCP `fleet` tool; the dashboard's fleet row reads
+   *"not starting jobs · N"* where it used to say `idle`; and the requeue event carries
+   `worker_assign_failures`. Still open: the same distinction on `list_runs`, which
+   still shows a cycling run as plain `queued`.
 6. **Give join-anywhere workers a lease object.** A self-declared wall the control plane
    can see, expire, and schedule against, even with no provider behind it.
+
+**What the shipped part does and does not do.** It is a *gate*, not a cure: the cancel
+still does not reap, the heartbeat still does not come from the runner, and rows 1, 2
+and 4 remain open faults. What changed is that none of them can quietly consume the
+fleet any more — a worker exhibiting them drops out of rotation within ~3 minutes and
+says so. Items 1 and 2 are still the real fixes.
 
 Sequencing: this belongs as a **worker-hardening milestone in chuk-compute, taken before
 M5 service jobs** (§11 below). M5 multiplies the number of long-lived things one worker
@@ -660,6 +671,10 @@ rigs* above.
   runner-sourced liveness, proved transitions, telemetry as a second source, circuit
   breakers, and a lease object for join-anywhere workers. Four observed failures, three
   of which burned GPU time, and the rig's own reporting is what failed each time.
+  **The assignment gate landed 2026-07-27** (items 3 and 5, half of 4): a worker that
+  takes assignments without starting them, or that holds a card while claiming idle, is
+  now refused work and visibly labelled. Next in this workstream is runner-sourced
+  liveness — the gate contains the symptom, it does not fix the cause.
 - **B. The training-rig contract** — finish `artifacts_in`, make `optim.pt` and resume
   semantics normative, then ship `chuk-train-rig` as the optional reference
   implementation. Item 9 and the E-gates all sit downstream of trainers that can survive

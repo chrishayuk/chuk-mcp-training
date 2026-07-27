@@ -11,12 +11,15 @@ impl WorkerStore for PgStore {
         labels: &[String],
         hardware: &Hardware,
     ) -> Result<()> {
+        // assign_failures resets on join: a fresh process making the claim has
+        // not yet failed to start anything, and a worker whose runtime was
+        // restarted to clear a wedged executor must not stay quarantined.
         sqlx::query(
             "INSERT INTO workers (id, labels, hardware, connected, joined_at, last_seen)
              VALUES ($1, $2, $3, true, $4, $4)
              ON CONFLICT(id) DO UPDATE SET
                labels = excluded.labels, hardware = excluded.hardware,
-               connected = true, last_seen = excluded.last_seen",
+               connected = true, last_seen = excluded.last_seen, assign_failures = 0",
         )
         .bind(&id.0)
         .bind(serde_json::to_string(labels)?)
@@ -47,6 +50,27 @@ impl WorkerStore for PgStore {
     async fn set_worker_run(&self, id: &WorkerId, run: Option<&RunId>) -> Result<()> {
         sqlx::query("UPDATE workers SET current_run = $1 WHERE id = $2")
             .bind(run.map(|r| r.0.as_str()))
+            .bind(&id.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn record_assign_failure(&self, id: &WorkerId) -> Result<u32> {
+        // Increment and read back in one statement: two round trips could
+        // interleave with a concurrent clear and resurrect a stale count.
+        let row = sqlx::query(
+            "UPDATE workers SET assign_failures = assign_failures + 1
+             WHERE id = $1 RETURNING assign_failures",
+        )
+        .bind(&id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or(0, |r| r.get::<i32, _>("assign_failures").max(0) as u32))
+    }
+
+    async fn clear_assign_failures(&self, id: &WorkerId) -> Result<()> {
+        sqlx::query("UPDATE workers SET assign_failures = 0 WHERE id = $1")
             .bind(&id.0)
             .execute(&self.pool)
             .await?;
@@ -106,6 +130,19 @@ impl WorkerStore for PgStore {
             return Ok(None);
         };
         worker.lease = self.lease(id).await?;
+        // Latest sample only (not the series `worker_telemetry` builds): the
+        // scheduler calls this per worker per pump, and it needs one reading.
+        // Populated here as well as in `fleet` so both return the same shape —
+        // a `WorkerInfo` whose telemetry is `None` only when the worker has
+        // genuinely never reported, never because of which accessor built it.
+        worker.telemetry = sqlx::query(
+            "SELECT payload FROM worker_samples WHERE worker_id = $1 ORDER BY ts DESC LIMIT 1",
+        )
+        .bind(&id.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|row| serde_json::from_str(&row.get::<String, _>("payload")))
+        .transpose()?;
         Ok(Some(worker))
     }
 
