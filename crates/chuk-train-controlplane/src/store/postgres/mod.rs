@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS workers (
   connected    boolean NOT NULL DEFAULT true,
   current_run  text,
   joined_at    double precision NOT NULL,
-  last_seen    double precision NOT NULL
+  last_seen    double precision NOT NULL,
+  assign_failures integer NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS worker_samples (
   worker_id    text NOT NULL,
@@ -238,6 +239,7 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS experiments_run_id text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS experiment_ref text;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS created_by text;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS experiments_api_key_encrypted text;
+ALTER TABLE workers ADD COLUMN IF NOT EXISTS assign_failures integer NOT NULL DEFAULT 0;
 -- Monotonic execution sequence (the 5-digit tail of our EXEC-… ids). Ours
 -- alone — deliberately independent of chuk-experiments-server's run_ref_seq,
 -- since our execution ids no longer share their run-id shape.
@@ -366,6 +368,7 @@ fn worker_from_row(row: &PgRow) -> Result<WorkerInfo> {
         joined_at: row.get("joined_at"),
         last_seen,
         heartbeat_age_s: ((now() - last_seen) * 10.0).round() / 10.0,
+        assign_failures: row.get::<i32, _>("assign_failures").max(0) as u32,
         // Populated by worker()/fleet() from the leases + telemetry tables.
         lease: None,
         telemetry: None,
@@ -640,6 +643,36 @@ mod pg_live {
             .record_worker_samples(&wid, &BTreeMap::from([("sys/cpu_util".to_owned(), 0.5)]))
             .await.expect("samples");
         assert!(store.worker_telemetry(&wid).await.expect("telemetry").is_some());
+        // A single-worker read carries the latest sample too, not just `fleet` —
+        // it is what the scheduler's occupied-card gate reads.
+        assert_eq!(
+            store.worker(&wid).await.expect("worker").expect("some")
+                .telemetry.expect("telemetry inline")["sys/cpu_util"],
+            0.5,
+        );
+
+        // assign_failures: `integer` (not bigint), RETURNING on UPDATE, and the
+        // join upsert's reset — the dialect-risky bits of the assignment gate.
+        assert_eq!(store.record_assign_failure(&wid).await.expect("fail 1"), 1);
+        assert_eq!(store.record_assign_failure(&wid).await.expect("fail 2"), 2);
+        assert_eq!(
+            store.worker(&wid).await.expect("worker").expect("some").assign_failures, 2,
+        );
+        store.clear_assign_failures(&wid).await.expect("clear");
+        assert_eq!(
+            store.worker(&wid).await.expect("worker").expect("some").assign_failures, 0,
+        );
+        store.record_assign_failure(&wid).await.expect("fail 3");
+        store.worker_joined(&wid, &["gpu".into()], &hw).await.expect("rejoin resets");
+        assert_eq!(
+            store.worker(&wid).await.expect("worker").expect("some").assign_failures, 0,
+        );
+        // An unknown worker must not error the reaper's sweep.
+        assert_eq!(
+            store.record_assign_failure(&WorkerId("pgtest-never-joined".into()))
+                .await.expect("unknown worker"),
+            0,
+        );
 
         // runs: next_queued + the experiments-mirror id + the outbox
         let _ = store.next_queued().await.expect("next_queued");

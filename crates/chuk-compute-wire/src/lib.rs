@@ -33,7 +33,9 @@ pub use blob::{BlobMethod, BlobUrlRequest, BlobUrlResponse};
 pub use capability::{Accelerator, Capabilities, GpuInfo, WorkerClass};
 pub use constants::{
     API_PREFIX, DEFAULT_TELEMETRY_INTERVAL_SECS, DEFAULT_TERM_GRACE_SECS, PROTOCOL_VERSION,
-    SANDBOX_PLACEHOLDER, SYS_METRIC_PREFIX,
+    SANDBOX_PLACEHOLDER, SYS_CPU_UTIL, SYS_GPU_MEM_TOTAL_BYTES, SYS_GPU_MEM_USED_BYTES,
+    SYS_GPU_MEM_UTIL, SYS_GPU_POWER_W, SYS_GPU_TEMP_C, SYS_GPU_UTIL, SYS_MEM_TOTAL_BYTES,
+    SYS_MEM_USED_BYTES, SYS_MEM_UTIL, SYS_METRIC_PREFIX,
 };
 pub use ids::{ArtifactClass, CampaignId, JobId, Template, WorkerId};
 pub use job::{

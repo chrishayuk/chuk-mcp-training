@@ -386,6 +386,23 @@ fn worker_info(state: WorkerState, current_run: Option<&str>, age_s: f64) -> Wor
         heartbeat_age_s: age_s,
         lease: None,
         telemetry: None,
+        assign_failures: 0,
+    }
+}
+
+/// `worker_info` with a stated consecutive-assignment-failure count.
+fn worker_with_failures(failures: u32) -> WorkerInfo {
+    WorkerInfo {
+        assign_failures: failures,
+        ..worker_info(WorkerState::Connected, None, 1.0)
+    }
+}
+
+/// `worker_info` reporting one `sys/*` telemetry reading.
+fn worker_with_telemetry(key: &str, value: f64) -> WorkerInfo {
+    WorkerInfo {
+        telemetry: Some(std::collections::BTreeMap::from([(key.to_owned(), value)])),
+        ..worker_info(WorkerState::Connected, None, 1.0)
     }
 }
 
@@ -403,6 +420,63 @@ fn assignment_eligibility_honours_run_drain_and_staleness() {
     assert!(!eligible_for_assignment(&fresh(120.0), 90.0));
     // Exactly at the boundary is still eligible (strictly greater excludes).
     assert!(eligible_for_assignment(&fresh(90.0), 90.0));
+}
+
+#[test]
+fn a_worker_that_never_starts_its_assignments_stops_receiving_them() {
+    // Below the limit it keeps its place in the rotation: one dropped AssignJob
+    // is a lost message, not a broken worker.
+    for failures in 0..MAX_CONSECUTIVE_ASSIGN_FAILURES {
+        assert!(
+            eligible_for_assignment(&worker_with_failures(failures), 90.0),
+            "{failures} failures should not yet quarantine a worker"
+        );
+    }
+    // At the limit it is out — this is the 103-minute Colab loop, refused.
+    assert!(!eligible_for_assignment(
+        &worker_with_failures(MAX_CONSECUTIVE_ASSIGN_FAILURES),
+        90.0
+    ));
+    assert!(!eligible_for_assignment(
+        &worker_with_failures(MAX_CONSECUTIVE_ASSIGN_FAILURES + 70),
+        90.0
+    ));
+}
+
+#[test]
+fn a_worker_holding_vram_while_claiming_idle_is_refused() {
+    // The observed case: 12.88 GB of a 14.56 GB card still held by a cancelled
+    // run's process, while the worker reported itself free.
+    assert!(!eligible_for_assignment(
+        &worker_with_telemetry(SYS_GPU_MEM_UTIL, 12.88 / 14.56),
+        90.0
+    ));
+    // A genuinely idle card is fine — an empty CUDA context is tens of MB.
+    assert!(eligible_for_assignment(
+        &worker_with_telemetry(SYS_GPU_MEM_UTIL, 0.01),
+        90.0
+    ));
+    // Exactly at the threshold is still eligible (strictly greater excludes).
+    assert!(eligible_for_assignment(
+        &worker_with_telemetry(SYS_GPU_MEM_UTIL, BUSY_GPU_MEM_UTIL),
+        90.0
+    ));
+}
+
+#[test]
+fn absent_gpu_telemetry_never_gates_a_worker() {
+    // No sample at all — CPU-only host, nvidia-smi absent, or telemetry merely
+    // late. Absent evidence is not evidence of a busy card, and gating on it
+    // would strand every worker that has not reported yet.
+    assert!(eligible_for_assignment(
+        &worker_info(WorkerState::Connected, None, 1.0),
+        90.0
+    ));
+    // Reporting *other* sys/* keys but no GPU memory is the same case.
+    assert!(eligible_for_assignment(
+        &worker_with_telemetry("sys/cpu_util", 0.99),
+        90.0
+    ));
 }
 
 #[test]
@@ -887,6 +961,96 @@ async fn reap_stuck_assignments_requeues_an_unconfirmed_assign() {
 
     let after = hub.store.run(&run).await.unwrap().unwrap();
     assert_eq!(after.summary.state, RunState::Queued);
+}
+
+#[tokio::test]
+async fn a_worker_that_takes_assignments_and_never_starts_them_is_taken_out_of_rotation() {
+    // The 2026-07-26 Colab failure, end to end. Note what is NOT wrong here:
+    // the link is live and receiving (rx is held open and drained every round),
+    // the worker heartbeats, and it reports no current run. Only the executor
+    // is dead — which the control plane cannot see. Before this test's fix, the
+    // reap's own re-pump handed the run straight back, and the pair cycled
+    // `assigned → assignment_timed_out → queued` seventy times over 103 minutes.
+    let hub = test_hub().await;
+    let run = hub.submit("r", &shell_run(), None, None).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let worker = WorkerId("w-dead-runner".into());
+    hub.attach(&worker, tx, &[], &Hardware::default()).await.unwrap();
+
+    // Each round: the worker is handed the job, silently does nothing, and the
+    // reaper gives up on that dispatch. It keeps its place until the limit.
+    for round in 1..=MAX_CONSECUTIVE_ASSIGN_FAILURES {
+        assert!(
+            matches!(rx.recv().await.unwrap(), wire::CpToWorker::AssignJob { .. }),
+            "round {round}: expected to be handed the job again"
+        );
+        hub.reap_stuck_assignments_older_than(0.0).await.unwrap();
+        assert_eq!(
+            hub.store.worker(&worker).await.unwrap().unwrap().assign_failures,
+            round,
+            "round {round}: the failure must be charged to the worker"
+        );
+    }
+
+    // Now quarantined: the run is queued and stays queued, and nothing more is
+    // sent. This is the loop terminating.
+    assert_eq!(hub.store.run(&run).await.unwrap().unwrap().summary.state, RunState::Queued);
+    hub.pump().await.unwrap();
+    hub.pump().await.unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "a quarantined worker must not be handed the run again"
+    );
+    assert_eq!(hub.store.run(&run).await.unwrap().unwrap().summary.state, RunState::Queued);
+
+    // And the run is not lost with it: a healthy worker joining picks it up.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    hub.attach(&WorkerId("w-healthy".into()), tx2, &[], &Hardware::default()).await.unwrap();
+    assert!(matches!(rx2.recv().await.unwrap(), wire::CpToWorker::AssignJob { .. }));
+    assert_eq!(hub.store.run(&run).await.unwrap().unwrap().summary.state, RunState::Assigned);
+}
+
+#[tokio::test]
+async fn a_confirmed_start_releases_a_quarantined_worker() {
+    // Quarantine must be recoverable without operator intervention: a worker
+    // whose executor comes back proves it the only way that counts, by starting
+    // a job. Nothing else clears it — a heartbeat is exactly the signal that
+    // was lying in the first place.
+    let hub = test_hub().await;
+    let run = hub.submit("r", &shell_run(), None, None).await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let worker = WorkerId("w-recovers".into());
+    hub.attach(&worker, tx, &[], &Hardware::default()).await.unwrap();
+
+    for _ in 0..MAX_CONSECUTIVE_ASSIGN_FAILURES {
+        let _ = rx.try_recv();
+        hub.reap_stuck_assignments_older_than(0.0).await.unwrap();
+    }
+    let quarantined = hub.store.worker(&worker).await.unwrap().unwrap();
+    assert!(!eligible_for_assignment(&quarantined, HEARTBEAT_TIMEOUT.as_secs_f64()));
+
+    // Heartbeats alone do not release it — that is the whole point.
+    hub.store.worker_seen(&worker).await.unwrap();
+    assert_eq!(
+        hub.store.worker(&worker).await.unwrap().unwrap().assign_failures,
+        MAX_CONSECUTIVE_ASSIGN_FAILURES
+    );
+
+    hub.on_message(
+        &worker,
+        wire::WorkerToCp::JobStarted { seq: 1, job_id: wire::JobId::from(run.0.clone()) },
+    )
+    .await
+    .unwrap();
+
+    let recovered = hub.store.worker(&worker).await.unwrap().unwrap();
+    assert_eq!(recovered.assign_failures, 0);
+    assert_eq!(
+        recovered.current_run.as_ref(),
+        None,
+        "the reaper released the run; the start does not reclaim it"
+    );
+    assert!(eligible_for_assignment(&recovered, HEARTBEAT_TIMEOUT.as_secs_f64()));
 }
 
 #[tokio::test]

@@ -48,6 +48,14 @@ pub struct WorkerInfo {
     /// `None` until it reports a sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<BTreeMap<String, f64>>,
+    /// Consecutive assignments this worker was given and never confirmed with a
+    /// `JobStarted`. Reset by a confirmed start or a fresh join. At
+    /// [`crate::MAX_CONSECUTIVE_ASSIGN_FAILURES`] the scheduler stops assigning
+    /// to it — and the count is on the wire, not just in the scheduler, so a
+    /// worker silently dropping every job is visible on the fleet view instead
+    /// of being readable only from the run's lifecycle events.
+    #[serde(default)]
+    pub assign_failures: u32,
 }
 
 /// One host-telemetry reading at a point in time — a `series` element.

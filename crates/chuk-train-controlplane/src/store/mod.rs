@@ -51,6 +51,16 @@ pub trait WorkerStore: Send + Sync {
 
     async fn set_worker_run(&self, id: &WorkerId, run: Option<&RunId>) -> Result<()>;
 
+    /// Record that an assignment to this worker timed out without a
+    /// `JobStarted`, returning the new consecutive-failure count. Counting is
+    /// what turns the requeue into a retry policy rather than a loop; see
+    /// [`chuk_train_proto::MAX_CONSECUTIVE_ASSIGN_FAILURES`].
+    async fn record_assign_failure(&self, id: &WorkerId) -> Result<u32>;
+
+    /// Zero a worker's consecutive-failure count — its executor has proven it
+    /// is alive by starting a job, or a new process has joined under this id.
+    async fn clear_assign_failures(&self, id: &WorkerId) -> Result<()>;
+
     async fn worker(&self, id: &WorkerId) -> Result<Option<WorkerInfo>>;
 
     async fn fleet(&self) -> Result<Vec<WorkerInfo>>;
